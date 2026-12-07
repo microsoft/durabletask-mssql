@@ -9,6 +9,7 @@ namespace DurableTask.SqlServer.Tests.Integration
     using System.Data;
     using System.Linq;
     using System.Reflection;
+    using System.Threading;
     using System.Threading.Tasks;
     using DurableTask.Core;
     using DurableTask.SqlServer.Tests.Logging;
@@ -445,6 +446,69 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.AcquiredAppLock(),
                     LogAssert.SprocCompleted("dt._GetVersions"))
                 .EndOfLog();
+        }
+
+        [Fact]
+        public async Task OrchestrationPickupResumesAndWrapsWithinOneCall()
+        {
+            using TestDatabase testDb = this.CreateTestDb();
+            IOrchestrationService service = this.CreateServiceWithTestDb(testDb);
+            await service.CreateAsync(recreateInstanceStore: true);
+
+            async Task Enqueue(string id, bool delayed = false)
+            {
+                await using var connection = new SqlConnection(testDb.ConnectionString);
+                await connection.OpenAsync();
+                await using var command = new SqlCommand("dt.CreateInstance", connection) { CommandType = CommandType.StoredProcedure };
+                command.Parameters.Add("@Name", SqlDbType.VarChar, 300).Value = "PickupTest";
+                command.Parameters.Add("@InstanceID", SqlDbType.VarChar, 100).Value = id;
+                if (delayed)
+                {
+                    command.Parameters.Add("@StartTime", SqlDbType.DateTime2).Value = DateTime.UtcNow.AddDays(1);
+                }
+
+                await command.ExecuteNonQueryAsync();
+            }
+
+            Task<TaskOrchestrationWorkItem> Claim() =>
+                service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, CancellationToken.None);
+
+            await Enqueue("m");
+            Assert.Equal("m", (await Claim()).InstanceId);
+            await Enqueue("a");
+            await Enqueue("z");
+            await Enqueue("x", delayed: true);
+
+            Assert.Equal("z", (await Claim()).InstanceId);
+            Assert.Equal("a", (await Claim()).InstanceId);
+
+            // The wrap must include the cursor itself so its expired lease can be recovered.
+            await SharedTestHelpers.ExecuteSqlAsync(
+                this.output,
+                "UPDATE dt.Instances SET LockExpiration = DATEADD(minute, -1, SYSUTCDATETIME()) WHERE InstanceID = 'a'",
+                testDb.ConnectionString);
+            Assert.Equal("a", (await Claim()).InstanceId);
+            Assert.Null(await Claim()); // The remaining events are leased or delayed.
+        }
+
+        [Fact]
+        public async Task ConcurrentPickupsCannotClaimTheSameInstanceAfterWrapping()
+        {
+            using TestDatabase testDb = this.CreateTestDb();
+            IOrchestrationService first = this.CreateServiceWithTestDb(testDb);
+            IOrchestrationService second = this.CreateServiceWithTestDb(testDb);
+            await first.CreateAsync(recreateInstanceStore: true);
+
+            await SharedTestHelpers.ExecuteSqlAsync(this.output, "EXEC dt.CreateInstance @Name='Test', @InstanceID='m'", testDb.ConnectionString);
+            Assert.Equal("m", (await first.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, CancellationToken.None)).InstanceId);
+            await SharedTestHelpers.ExecuteSqlAsync(this.output, "EXEC dt.CreateInstance @Name='Test', @InstanceID='z'", testDb.ConnectionString);
+            Assert.Equal("z", (await second.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, CancellationToken.None)).InstanceId);
+
+            await SharedTestHelpers.ExecuteSqlAsync(this.output, "EXEC dt.CreateInstance @Name='Test', @InstanceID='a'", testDb.ConnectionString);
+            var claims = await Task.WhenAll(
+                first.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, CancellationToken.None),
+                second.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, CancellationToken.None));
+            Assert.Equal("a", Assert.Single(claims, item => item != null).InstanceId);
         }
 
         /// <summary>

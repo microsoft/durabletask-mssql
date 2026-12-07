@@ -32,6 +32,8 @@ namespace DurableTask.SqlServer
         readonly SqlDbManager dbManager;
         readonly string lockedByValue;
         readonly string userId;
+        // A hint per queue, not a lease or a shared checkpoint. Concurrent fetches may advance it independently.
+        readonly string?[] lastPickupIds = new string?[Enum.GetValues(typeof(OrchestrationFilterType)).Length];
 
         public SqlOrchestrationService(SqlOrchestrationServiceSettings? settings)
         {
@@ -189,6 +191,12 @@ namespace DurableTask.SqlServer
                 command.Parameters.Add("@BatchSize", SqlDbType.Int).Value = batchSize;
                 command.Parameters.Add("@LockedBy", SqlDbType.VarChar, 100).Value = lockOwnershipToken;
                 command.Parameters.Add("@LockExpiration", SqlDbType.DateTime2).Value = lockExpiration;
+                string? afterInstanceId = Volatile.Read(ref this.lastPickupIds[(int)orchestrationFilterType]);
+                if (afterInstanceId != null)
+                {
+                    command.Parameters.Add("@AfterInstanceID", SqlDbType.VarChar, 100).Value = afterInstanceId;
+                }
+
                 if (orchestrationFilterType == OrchestrationFilterType.OrchestrationsOnly)
                 {
                     command.Parameters.Add("@OrchestrationType", SqlDbType.Int).Value = 0;
@@ -242,6 +250,7 @@ namespace DurableTask.SqlServer
 
                     if (messages.Count == 0)
                     {
+                        Interlocked.CompareExchange(ref this.lastPickupIds[(int)orchestrationFilterType], null, afterInstanceId);
                         if (!isWaiting)
                         {
                             this.traceHelper.GenericInfoEvent(
@@ -270,6 +279,13 @@ namespace DurableTask.SqlServer
                         if (instanceExists)
                         {
                             instanceId = SqlUtils.GetInstanceId(reader);
+                            // Older installations return only InstanceID and RuntimeStatus. Do not
+                            // send the optional argument until the database has advertised support.
+                            if (reader.FieldCount > 2 && reader.GetName(2) == "SupportsPickupCursor" && reader.GetBoolean(2))
+                            {
+                                Volatile.Write(ref this.lastPickupIds[(int)orchestrationFilterType], instanceId);
+                            }
+
                             currentStatus = SqlUtils.GetRuntimeStatus(reader);
                             isRunning =
                                 currentStatus == OrchestrationStatus.Running ||
