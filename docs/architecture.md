@@ -76,6 +76,8 @@ For more detailed information on scalability, see the [Scaling](scaling.md) topi
 
 The Durable SQL provider regularly polls the `dt.NewEvents` and `dt.NewTasks` tables for new events and tasks. Initially, there is a 0 to 50ms delay in between polling attempts. If no events are found, the SQL provider will slowly increase the amount of time in between polling intervals up to a maximum of **3 seconds**. This means that a mostly idle app could see up to 3 seconds delay between the time an execution is scheduled and when it is detected and executed.
 
+Each worker scans its orchestration or entity queue in passes. A pass records the highest queued instance ID at its start. Each pickup claims the lowest ready ID after the last pickup and at or below that end. When nothing in that range is ready, the worker starts a new pass from the lowest ready ID in the same SQL call. New, higher IDs cannot keep extending the current pass, so older IDs that become ready behind the cursor get another turn. This is a local scan hint, not FIFO ordering or a delivery-time guarantee. A worker restart or a poll that finds no ready work discards the hint. Leases, scheduled delivery, and activity pickup are unchanged.
+
 When the DTFx worker is scaled out to multiple instances, each instance polls the database independently. This reduces the likelihood that any event will actually be delayed by a per-instance polling loop. However, when scaled out to a large number of instances, this polling could result in undesirable performance overhead.
 
 ## Data storage
