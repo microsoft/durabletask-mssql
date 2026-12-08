@@ -33,7 +33,7 @@ namespace DurableTask.SqlServer
         readonly string lockedByValue;
         readonly string userId;
         // A hint per queue, not a lease or a shared checkpoint. Concurrent fetches may advance it independently.
-        readonly string?[] lastPickupIds = new string?[Enum.GetValues(typeof(OrchestrationFilterType)).Length];
+        readonly PickupCursor?[] pickupCursors = new PickupCursor?[Enum.GetValues(typeof(OrchestrationFilterType)).Length];
 
         public SqlOrchestrationService(SqlOrchestrationServiceSettings? settings)
         {
@@ -191,10 +191,11 @@ namespace DurableTask.SqlServer
                 command.Parameters.Add("@BatchSize", SqlDbType.Int).Value = batchSize;
                 command.Parameters.Add("@LockedBy", SqlDbType.VarChar, 100).Value = lockOwnershipToken;
                 command.Parameters.Add("@LockExpiration", SqlDbType.DateTime2).Value = lockExpiration;
-                string? afterInstanceId = Volatile.Read(ref this.lastPickupIds[(int)orchestrationFilterType]);
-                if (afterInstanceId != null)
+                PickupCursor? cursor = Volatile.Read(ref this.pickupCursors[(int)orchestrationFilterType]);
+                if (cursor != null)
                 {
-                    command.Parameters.Add("@AfterInstanceID", SqlDbType.VarChar, 100).Value = afterInstanceId;
+                    command.Parameters.Add("@AfterInstanceID", SqlDbType.VarChar, 100).Value = cursor.AfterInstanceId;
+                    command.Parameters.Add("@SweepEndInstanceID", SqlDbType.VarChar, 100).Value = cursor.SweepEndInstanceId;
                 }
 
                 if (orchestrationFilterType == OrchestrationFilterType.OrchestrationsOnly)
@@ -218,6 +219,7 @@ namespace DurableTask.SqlServer
                 }
                 catch (Exception e)
                 {
+                    Interlocked.CompareExchange(ref this.pickupCursors[(int)orchestrationFilterType], null, cursor);
                     this.traceHelper.ProcessingError(e, new OrchestrationInstance());
                     throw;
                 }
@@ -250,7 +252,7 @@ namespace DurableTask.SqlServer
 
                     if (messages.Count == 0)
                     {
-                        Interlocked.CompareExchange(ref this.lastPickupIds[(int)orchestrationFilterType], null, afterInstanceId);
+                        Interlocked.CompareExchange(ref this.pickupCursors[(int)orchestrationFilterType], null, cursor);
                         if (!isWaiting)
                         {
                             this.traceHelper.GenericInfoEvent(
@@ -280,10 +282,11 @@ namespace DurableTask.SqlServer
                         {
                             instanceId = SqlUtils.GetInstanceId(reader);
                             // Older installations return only InstanceID and RuntimeStatus. Do not
-                            // send the optional argument until the database has advertised support.
-                            if (reader.FieldCount > 2 && reader.GetName(2) == "SupportsPickupCursor" && reader.GetBoolean(2))
+                            // send either optional argument until the database returns a sweep end.
+                            if (reader.FieldCount > 2 && reader.GetName(2) == "PickupSweepEnd")
                             {
-                                Volatile.Write(ref this.lastPickupIds[(int)orchestrationFilterType], instanceId);
+                                PickupCursor? next = reader.IsDBNull(2) ? null : new PickupCursor(instanceId, reader.GetString(2));
+                                Interlocked.CompareExchange(ref this.pickupCursors[(int)orchestrationFilterType], next, cursor);
                             }
 
                             currentStatus = SqlUtils.GetRuntimeStatus(reader);
@@ -1100,6 +1103,19 @@ namespace DurableTask.SqlServer
             }
 
             public TaskScheduledEvent ScheduledEvent { get; }
+        }
+
+        sealed class PickupCursor
+        {
+            public PickupCursor(string afterInstanceId, string sweepEndInstanceId)
+            {
+                this.AfterInstanceId = afterInstanceId;
+                this.SweepEndInstanceId = sweepEndInstanceId;
+            }
+
+            public string AfterInstanceId { get; }
+
+            public string SweepEndInstanceId { get; }
         }
 
         enum OrchestrationFilterType

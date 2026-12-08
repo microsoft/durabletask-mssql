@@ -455,40 +455,74 @@ namespace DurableTask.SqlServer.Tests.Integration
             IOrchestrationService service = this.CreateServiceWithTestDb(testDb);
             await service.CreateAsync(recreateInstanceStore: true);
 
-            async Task Enqueue(string id, bool delayed = false)
-            {
-                await using var connection = new SqlConnection(testDb.ConnectionString);
-                await connection.OpenAsync();
-                await using var command = new SqlCommand("dt.CreateInstance", connection) { CommandType = CommandType.StoredProcedure };
-                command.Parameters.Add("@Name", SqlDbType.VarChar, 300).Value = "PickupTest";
-                command.Parameters.Add("@InstanceID", SqlDbType.VarChar, 100).Value = id;
-                if (delayed)
-                {
-                    command.Parameters.Add("@StartTime", SqlDbType.DateTime2).Value = DateTime.UtcNow.AddDays(1);
-                }
-
-                await command.ExecuteNonQueryAsync();
-            }
-
             Task<TaskOrchestrationWorkItem> Claim() =>
                 service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, CancellationToken.None);
 
-            await Enqueue("m");
+            await EnqueuePickupInstanceAsync(testDb.ConnectionString, "m");
             Assert.Equal("m", (await Claim()).InstanceId);
-            await Enqueue("a");
-            await Enqueue("z");
-            await Enqueue("x", delayed: true);
+            await EnqueuePickupInstanceAsync(testDb.ConnectionString, "a");
+            await EnqueuePickupInstanceAsync(testDb.ConnectionString, "z");
+            await EnqueuePickupInstanceAsync(testDb.ConnectionString, "x", delayed: true);
 
-            Assert.Equal("z", (await Claim()).InstanceId);
+            // "z" is above the previous pass end ("m"). Start the next pass at "a".
             Assert.Equal("a", (await Claim()).InstanceId);
+            Assert.Equal("z", (await Claim()).InstanceId);
 
-            // The wrap must include the cursor itself so its expired lease can be recovered.
+            // A new pass revisits earlier IDs, including instances whose lease has expired.
             await SharedTestHelpers.ExecuteSqlAsync(
                 this.output,
                 "UPDATE dt.Instances SET LockExpiration = DATEADD(minute, -1, SYSUTCDATETIME()) WHERE InstanceID = 'a'",
                 testDb.ConnectionString);
             Assert.Equal("a", (await Claim()).InstanceId);
             Assert.Null(await Claim()); // The remaining events are leased or delayed.
+        }
+
+        [Fact]
+        public async Task OrchestrationPickupServesEarlierWorkDuringIncreasingArrivals()
+        {
+            using TestDatabase testDb = this.CreateTestDb();
+            IOrchestrationService service = this.CreateServiceWithTestDb(testDb);
+            await service.CreateAsync(recreateInstanceStore: true);
+            await EnqueuePickupInstanceAsync(testDb.ConnectionString, "a");
+
+            Task<TaskOrchestrationWorkItem> Claim() =>
+                service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, CancellationToken.None);
+            Task MakeEarlierWorkReady() => SharedTestHelpers.ExecuteSqlAsync(this.output,
+                "UPDATE dt.Instances SET LockedBy = NULL, LockExpiration = NULL WHERE InstanceID = 'a'", testDb.ConnectionString);
+
+            Assert.Equal("a", (await Claim()).InstanceId);
+            await MakeEarlierWorkReady();
+
+            var pickups = new List<string>();
+            for (int i = 0; i < 30; i++)
+            {
+                await EnqueuePickupInstanceAsync(testDb.ConnectionString, $"z{i:D3}");
+                string id = (await Claim()).InstanceId;
+                pickups.Add(id);
+                if (id == "a")
+                {
+                    await MakeEarlierWorkReady();
+                }
+            }
+
+            int firstNewPickup = pickups.FindIndex(id => id != "a");
+            Assert.NotEqual(-1, firstNewPickup);
+            Assert.Contains("a", pickups.Skip(firstNewPickup + 1));
+        }
+
+        static async Task EnqueuePickupInstanceAsync(string connectionString, string id, bool delayed = false)
+        {
+            await using var connection = new SqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new SqlCommand("dt.CreateInstance", connection) { CommandType = CommandType.StoredProcedure };
+            command.Parameters.Add("@Name", SqlDbType.VarChar, 300).Value = "PickupTest";
+            command.Parameters.Add("@InstanceID", SqlDbType.VarChar, 100).Value = id;
+            if (delayed)
+            {
+                command.Parameters.Add("@StartTime", SqlDbType.DateTime2).Value = DateTime.UtcNow.AddDays(1);
+            }
+
+            await command.ExecuteNonQueryAsync();
         }
 
         [Fact]

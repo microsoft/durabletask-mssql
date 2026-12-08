@@ -639,7 +639,8 @@ CREATE OR ALTER PROCEDURE __SchemaNamePlaceholder__._LockNextOrchestration
     @LockExpiration datetime2,
     -- Orchestration type: NULL = any, 0 = orchestration, 1 = entity
     @OrchestrationType BIT = NULL,
-    @AfterInstanceID varchar(100) = NULL
+    @AfterInstanceID varchar(100) = NULL,
+    @SweepEndInstanceID varchar(100) = NULL
 AS
 BEGIN
     DECLARE @now datetime2 = SYSUTCDATETIME()
@@ -649,7 +650,8 @@ BEGIN
     DECLARE @runtimeStatus varchar(30)
     DECLARE @tags varchar(8000)
     DECLARE @TaskHub varchar(50) = __SchemaNamePlaceholder__.CurrentTaskHub()
-    DECLARE @wrapped bit = 0
+    DECLARE @newSweep bit = CASE WHEN @AfterInstanceID IS NULL OR @SweepEndInstanceID IS NULL THEN 1 ELSE 0 END
+    DECLARE @sweepEnd varchar(100) = @SweepEndInstanceID
 
     BEGIN TRANSACTION
 
@@ -658,41 +660,46 @@ BEGIN
     -- order across all stored procedures that execute within a transaction.
     -- Table order for this sproc: Instances --> NewEvents --> Payloads --> History
 
-    -- Resume beyond the last pickup, then wrap once if necessary. Keep the ranges
-    -- separate so each can seek on (TaskHub, InstanceID), even with a cached plan.
+    -- Don't let new, higher IDs extend an existing pass indefinitely. Start a fresh
+    -- pass on the same call if the remaining range has no eligible instance.
     WHILE 1 = 1
     BEGIN
         ;WITH QueuedEvents AS (
             SELECT [InstanceID], [VisibleTime] FROM NewEvents WITH (READPAST)
-            WHERE [TaskHub] = @TaskHub AND @AfterInstanceID IS NULL
+            WHERE [TaskHub] = @TaskHub AND @newSweep = 1
             UNION ALL
             SELECT [InstanceID], [VisibleTime] FROM NewEvents WITH (READPAST)
-            WHERE [TaskHub] = @TaskHub AND @wrapped = 0 AND [InstanceID] > @AfterInstanceID
-            UNION ALL
-            SELECT [InstanceID], [VisibleTime] FROM NewEvents WITH (READPAST)
-            WHERE [TaskHub] = @TaskHub AND @wrapped = 1 AND [InstanceID] <= @AfterInstanceID
+            WHERE [TaskHub] = @TaskHub AND @newSweep = 0
+                AND [InstanceID] > @AfterInstanceID AND [InstanceID] <= @sweepEnd
+        ), Candidate AS (
+            SELECT TOP (1) I.[InstanceID], I.[LockedBy], I.[LockExpiration], I.[ParentInstanceID],
+                I.[RuntimeStatus], I.[Version], I.[Tags]
+            FROM Instances I WITH (READPAST) INNER JOIN QueuedEvents E ON E.[InstanceID] = I.[InstanceID]
+            WHERE
+                I.[TaskHub] = @TaskHub AND
+                (I.[LockExpiration] IS NULL OR I.[LockExpiration] < @now) AND
+                (E.[VisibleTime] IS NULL OR E.[VisibleTime] < @now) AND
+                (@OrchestrationType IS NULL OR
+                    (@OrchestrationType = 0 AND I.[InstanceID] NOT LIKE '@%@%') OR
+                    (@OrchestrationType = 1 AND I.[InstanceID] LIKE '@%@%'))
+            ORDER BY I.[InstanceID]
         )
-        UPDATE TOP (1) Instances WITH (READPAST)
+        UPDATE Candidate
         SET
             [LockedBy] = @LockedBy,
             [LockExpiration] = @LockExpiration,
-            @instanceID = I.[InstanceID],
-            @parentInstanceID = I.[ParentInstanceID],
-            @runtimeStatus = I.[RuntimeStatus],
-            @version = I.[Version],
-            @tags = I.[Tags]
-        FROM Instances I WITH (READPAST) INNER JOIN QueuedEvents E ON E.[InstanceID] = I.[InstanceID]
-        WHERE
-            I.[TaskHub] = @TaskHub AND
-            (I.[LockExpiration] IS NULL OR I.[LockExpiration] < @now) AND
-            (E.[VisibleTime] IS NULL OR E.[VisibleTime] < @now) AND
-            (@OrchestrationType IS NULL OR
-                (@OrchestrationType = 0 AND I.[InstanceID] NOT LIKE '@%@%') OR
-                (@OrchestrationType = 1 AND I.[InstanceID] LIKE '@%@%'))
+            @instanceID = [InstanceID],
+            @parentInstanceID = [ParentInstanceID],
+            @runtimeStatus = [RuntimeStatus],
+            @version = [Version],
+            @tags = [Tags]
 
-        IF @instanceID IS NOT NULL OR @AfterInstanceID IS NULL OR @wrapped = 1 BREAK
-        SET @wrapped = 1
+        IF @instanceID IS NOT NULL OR @newSweep = 1 BREAK
+        SET @newSweep = 1
     END
+
+    IF @newSweep = 1 AND @instanceID IS NOT NULL
+        SELECT @sweepEnd = MAX([InstanceID]) FROM NewEvents WITH (READPAST) WHERE [TaskHub] = @TaskHub
 
     -- Result #1: The list of new events to fetch.
     -- IMPORTANT: DO NOT CHANGE THE ORDER OF RETURNED COLUMNS!
@@ -734,7 +741,7 @@ BEGIN
     END
 
     -- Result #2: Basic information about this instance, including its runtime status
-    SELECT @instanceID AS [InstanceID], @runtimeStatus AS [RuntimeStatus], CAST(1 AS bit) AS [SupportsPickupCursor]
+    SELECT @instanceID AS [InstanceID], @runtimeStatus AS [RuntimeStatus], @sweepEnd AS [PickupSweepEnd]
 
     -- Result #3: The full event history for the locked instance
     -- NOTE: This must be kept consistent with the dt.HistoryEvents custom data type
