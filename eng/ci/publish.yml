@@ -5,6 +5,14 @@
 trigger: none # only trigger is manual
 pr: none # only trigger is manual
 
+parameters:
+# When true, each package is published with NuGet trusted publishing using
+# eng/templates/nuget-trusted-publish.yml instead of the NuGet API key.
+- name: useEsrpNuGet
+  displayName: 'Publish to NuGet with trusted publishing'
+  type: boolean
+  default: false
+
 resources:
     repositories:
         - repository: 1es
@@ -82,14 +90,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.SqlServer)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.SqlServer.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.SqlServer.AzureFunctions*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Excludes Microsoft.DurableTask.SqlServer.AzureFunctions.nupkg
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.SqlServer
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.SqlServer)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.SqlServer.*.nupkg;!$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.SqlServer.AzureFunctions*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Excludes Microsoft.DurableTask.SqlServer.AzureFunctions.nupkg
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
       # NuGet release (Microsoft.DurableTask.SqlServer.AzureFunctions)
       - job: nugetRelease_Microsoft_DurableTask_SqlServer_AzureFunctions
@@ -107,14 +120,19 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.DurableTask.SqlServer.AzureFunctions)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.SqlServer.AzureFunctions.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.DurableTask.SqlServer.AzureFunctions
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.DurableTask.SqlServer.AzureFunctions)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.DurableTask.SqlServer.AzureFunctions.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
 
 
       # NuGet release (Microsoft.Azure.Functions.Worker.Extensions.DurableTask.SqlServer)
@@ -133,11 +151,16 @@ extends:
             artifactName: drop
             targetPath: $(System.DefaultWorkingDirectory)/drop
         steps:
-        - task: 1ES.PublishNuget@1
-          displayName: 'NuGet push (Microsoft.Azure.Functions.Worker.Extensions.DurableTask.SqlServer)'
-          inputs:
-            command: push
-            nuGetFeedType: external
-            publishFeedCredentials: 'DurableTask org NuGet API Key'
-            packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.Azure.Functions.Worker.Extensions.DurableTask.SqlServer.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
-            packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
+        - ${{ if eq(parameters.useEsrpNuGet, true) }}:
+          - template: /eng/templates/nuget-trusted-publish.yml@self
+            parameters:
+              packageId: Microsoft.Azure.Functions.Worker.Extensions.DurableTask.SqlServer
+        - ${{ else }}:
+          - task: 1ES.PublishNuget@1
+            displayName: 'NuGet push (Microsoft.Azure.Functions.Worker.Extensions.DurableTask.SqlServer)'
+            inputs:
+              command: push
+              nuGetFeedType: external
+              publishFeedCredentials: 'DurableTask org NuGet API Key'
+              packagesToPush: '$(System.DefaultWorkingDirectory)/drop/Microsoft.Azure.Functions.Worker.Extensions.DurableTask.SqlServer.*.nupkg;!$(System.DefaultWorkingDirectory)/**/*.symbols.nupkg' # Despite this being a custom command, we need to keep this for 1ES validation
+              packageParentPath: $(System.DefaultWorkingDirectory) # This needs to be set to some prefix of the `packagesToPush` parameter. Apparently it helps with SDL tooling
