@@ -452,7 +452,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                 onEvent: (ctx, name, value) => tcs.TrySetResult(JsonConvert.DeserializeObject<string>(value)));
 
             await instance.WaitForStart();
-            await this.WaitForLockToBeHeldAsync(instance.InstanceId, TimeSpan.FromSeconds(10));
+            string originalOwner = await this.WaitForLockToBeHeldAsync(instance.InstanceId, TimeSpan.FromSeconds(10));
 
             // Occupy the history slot the session's next checkpoint will write, as a concurrent
             // execution would, so that checkpoint fails with a primary key violation.
@@ -460,9 +460,9 @@ namespace DurableTask.SqlServer.Tests.Integration
 
             await instance.RaiseEventAsync("First", "1");
 
-            // The session must end and release its lock right away rather than keep running on
-            // state that was never persisted until the 15s idle timeout lets it go.
-            await this.WaitForLockToBeReleasedAsync(instance.InstanceId, TimeSpan.FromSeconds(5));
+            // A replay can acquire a new lease between polls. The rejected session must
+            // relinquish its own lease before the 15s idle timeout, not leave the instance idle.
+            await this.WaitForLockToBeReleasedAsync(instance.InstanceId, TimeSpan.FromSeconds(5), originalOwner);
 
             this.testService.LogProvider.TryGetLogs("DurableTask.Core", out var coreLogs);
             Assert.Contains(
@@ -589,14 +589,14 @@ END CATCH";
                 $"Instance '{instanceId}' lock was not held within {timeout.TotalSeconds}s — extended session did not engage.");
         }
 
-        async Task WaitForLockToBeReleasedAsync(string instanceId, TimeSpan timeout)
+        async Task WaitForLockToBeReleasedAsync(string instanceId, TimeSpan timeout, string originalOwner = null)
         {
             timeout = timeout.AdjustForDebugging();
             Stopwatch sw = Stopwatch.StartNew();
             while (sw.Elapsed < timeout)
             {
                 string lockedBy = await this.GetLockedByAsync(instanceId);
-                if (string.IsNullOrEmpty(lockedBy))
+                if (string.IsNullOrEmpty(lockedBy) || (originalOwner != null && lockedBy != originalOwner))
                 {
                     return;
                 }
