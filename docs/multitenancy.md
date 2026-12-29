@@ -14,11 +14,13 @@ Note that there are two modes for multi-tenancy, _shared schema_ mode and _isola
 
 Shared schema multitenancy works by isolating each app into a separate [task hub](taskhubs.md). The current task hub is determined by the credentials used to log into the database. For example, if your app connects to a Microsoft SQL database using **dbo** credentials (the default, built-in admin user for most databases), then the name of the connected task hub will be "dbo". Task hubs provide data isolation, ensuring that two users in the same database will not be able to access each other's data.
 
+Different task hubs can use the same instance ID. History reads and rewinds, including rewinds of child orchestrations, use the caller's task hub. Rewinding an instance that does not exist in that hub returns a not-found error.
+
 Shared schema mode is available starting in the v1.0.0 version of the MSSQL storage provider. The benefit of this mode is that fewer database objects need to be created in the database. It also enables high-privileged user accounts to write SQL queries that span multiple tenants. The downside of this mode is that schema updates must be applied to all tenants at once, which increases the risk associated with schema upgrades.
 
 ### Rolling upgrades
 
-Apps that use the same SQL schema also share its stored procedures and user-defined table types. Provider minor and patch releases preserve these database contracts so independently deployed apps can run different provider versions during a rolling upgrade. Start with a non-production environment and upgrade all apps using the shared schema promptly.
+Apps that use the same SQL schema also share its stored procedures and user-defined table types. When a newer provider version initializes the shared schema, its stored procedure updates take effect for all task hubs, including those still using older clients. Provider minor and patch releases preserve these database contracts so independently deployed apps can run different provider versions during a rolling upgrade. Start with a non-production environment and upgrade all apps using the shared schema promptly.
 
 A major provider release may intentionally include breaking database-contract changes. Coordinate those upgrades across every app using the schema, or configure isolated schema mode so each app can upgrade independently. Merely using separate task hubs or login credentials does not isolate schema versions.
 

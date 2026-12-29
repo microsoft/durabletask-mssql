@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.9.1
+
+### Updates
+
+* Keep orchestration history reads and rewinds scoped to the current task hub.
+
 ## v1.9.0
 
 ### Updates
