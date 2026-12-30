@@ -20,11 +20,21 @@ Shared schema mode is available starting in the v1.0.0 version of the MSSQL stor
 
 Apps that use the same SQL schema also share its stored procedures and user-defined table types. Provider minor and patch releases preserve these database contracts so independently deployed apps can run different provider versions during a rolling upgrade. Start with a non-production environment and upgrade all apps using the shared schema promptly.
 
-When you upgrade a shared schema to v1.9.1, existing database users keep their hubs and no jobs move. Users who already shared a hub still share it. Users created after the upgrade get the [new hub name format](taskhubs.md#configuring-task-hub-names). If a new name matches an old one under the database's collation, both refer to the same hub. No additional database permissions are needed for the upgrade.
+When you upgrade a shared schema to v1.9.1, no jobs move. Existing database users normally keep their hubs, including hubs they already shared. Users created after the upgrade get the [new hub name format](taskhubs.md#configuring-task-hub-names). If a new name matches an old one under the database's collation, both refer to the same hub. No additional database permissions are needed for the upgrade.
+
+**Users with restricted metadata visibility:** The upgrade saves the database security identifiers (SIDs) of users it can see. An app whose user cannot read its own `sys.database_principals` row (for example, because of `DENY VIEW DEFINITION`) can still use its saved SID to find its original hub. Running the upgrade as `db_owner` lets it register all users without granting the apps any new permissions.
+
+If the upgrade could not register every user and a hidden user's SID was not saved, the provider checks whether that user's old hub name had data **at upgrade time**. If it did, hub lookups stop rather than risk routing a different user to that data. Have a database owner run the following once for the affected schema (replace `dt` with your schema name), then retry the operation:
+
+```sql
+EXEC dt._UpdateVersion @RegisterTaskHubUsers = 1;
+```
+
+Registration restores access to populated hubs for users that predate the upgrade. A new user reusing an old name gets a separate hub. If the old hub was empty at upgrade time, an unregistered hidden user can start work immediately in a new-format hub; registration leaves that work there. For a pre-upgrade user in this last case, later restoring catalog visibility can switch the app back to the old name. Drain pending work before changing that permission.
 
 **Reusing a username:** Before v1.9.1, if you dropped the database user `Billing` and gave a different account the same username, that account used the original `Billing` hub. After the schema upgrade, a different account created as `Billing` gets its own hub with an account-specific suffix. It does not pick up jobs left in the original hub.
 
-If an app connects only through a Windows group, it keeps its old hub name only if the group was already mapped to the database and the hub contained data at upgrade time. Otherwise, the new hub name identifies the individual Windows account, not the group.
+If an app connects only through a Windows group, it keeps its old hub name only if it can see a group that was already mapped to the database and the hub contained data at upgrade time. Otherwise, the new hub name identifies the individual Windows account, not the group. Registering individual database users does not change this group-only rule.
 
 A major provider release may intentionally include breaking database-contract changes. Coordinate those upgrades across every app using the schema, or configure isolated schema mode so each app can upgrade independently. Merely using separate task hubs or login credentials does not isolate schema versions.
 

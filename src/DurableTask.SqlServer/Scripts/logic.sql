@@ -100,49 +100,70 @@ BEGIN
 
         DECLARE @cutoff datetime = (SELECT CONVERT(datetime, [Value]) FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:Cutoff')
         DECLARE @principalSID varbinary(85)
-        DECLARE @useLegacyName bit = 0
+        DECLARE @created datetime
+        IF @principalID <> 0
+            SELECT @principalSID = sid, @created = create_date FROM sys.database_principals WHERE principal_id = @principalID
 
-        -- Try to determine if this account was created before the cutoff date and has a legacy hub name using
-        -- the old naming convention.
-        IF @principalID = 0
+        DECLARE @userName sysname = USER_NAME()
+        DECLARE @legacyHub varchar(50)
+        IF @cutoff IS NOT NULL
+        BEGIN
+            -- The legacy convention for generating the hub name.
+            -- This can lead to collisions if two hub names share the same 150-byte prefix
+            DECLARE @legacyName varchar(150) = ISNULL(@userName, 'default')
+            SET @legacyHub = CASE WHEN LEN(@legacyName) > 50
+                THEN CONVERT(varchar(16), @legacyName) + '__' + CONVERT(varchar(32), HASHBYTES('MD5', @legacyName), 2)
+                ELSE @legacyName END
+        END
+
+        -- Explicit user with a hidden catalog row (e.g. DENY VIEW DEFINITION): identify it by its token SID.
+        IF @principalID <> 0 AND @principalSID IS NULL
+        BEGIN
+            SELECT @principalSID = T.sid FROM sys.user_token T WHERE T.principal_id = @principalID
+            -- A scalar function cannot THROW; the conversion error carries the diagnostic to the caller.
+            IF @principalSID IS NULL
+                RETURN CONVERT(int, 'Durable Task: cannot identify the current database user from its token.')
+
+            IF @cutoff IS NOT NULL
+            BEGIN
+                DECLARE @usersComplete bit = CASE WHEN EXISTS (SELECT 1 FROM GlobalSettings
+                    WHERE [Name] = 'TaskHubIdentity:UsersComplete') THEN 1 ELSE 0 END
+                -- If we recorded the user's SID before the cutoff, then it is definitely a legacy user so return the legacy hub name
+                IF EXISTS (SELECT 1 FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:User:' + CONVERT(varchar(170), @principalSID, 2))
+                    RETURN @legacyHub
+                -- Otherwise if the hub did exist before, but we were not able to obtain a complete list of users, then we cannot be sure that
+                -- if the current user is legacy or not. If the legacy hub had no work then we can return a new hub either way, but if we did
+                -- we must repor the error to the user rather than guessing
+                IF @usersComplete = 0 AND EXISTS (SELECT 1 FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:LegacyGroup:' + @legacyHub)
+                    RETURN CONVERT(int, 'Durable Task: cannot resolve the legacy task hub. As db_owner, run EXEC __SchemaNamePlaceholder__._UpdateVersion @RegisterTaskHubUsers = 1.')
+            END
+        END
+
+        -- Windows group-only users have no individual principal ID, only a principal ID for the group. At best we can determine the
+        -- creation time of the group. If any of the caller's groups predate the cutoff, and if the legacy hub was recorded as having
+        -- work before the cutoff, then we assume that the caller is a legacy user and return the legacy hub name
+        ELSE IF @principalID = 0
         BEGIN
             SET @principalSID = SUSER_SID()
-
-            -- A Windows user admitted only through a group may not have an individual database principal ID, so we cannot
-            -- check whether the user was created before the cutoff date.
-            -- At best we can check if one of the caller's Windows groups was created before the cutoff date.
-            IF EXISTS (SELECT 1 FROM sys.user_token T JOIN sys.database_principals P
+            IF @cutoff IS NOT NULL AND EXISTS (SELECT 1 FROM sys.user_token T JOIN sys.database_principals P
                 ON P.principal_id = T.principal_id AND P.sid = T.sid
                 WHERE T.type = 'WINDOWS GROUP' AND P.create_date < @cutoff)
-                SET @useLegacyName = 1
-        END
-        ELSE
-        BEGIN
-            -- Otherwise this account has a database principal ID. Again, check if it was created before the cutoff date.
-            SELECT @principalSID = P.sid, @useLegacyName = CASE WHEN P.create_date < @cutoff THEN 1 ELSE 0 END
-            FROM sys.database_principals P WHERE P.principal_id = @principalID
-        END
-
-        IF @useLegacyName = 1
-        BEGIN
-            DECLARE @legacyHub varchar(150) = ISNULL(USER_NAME(), 'default')
-            -- Use the legacy convention for generating the hub name.
-            -- This can lead to collisions if two hub names share the same 150-byte prefix
-            IF LEN(@legacyHub) > 50
-                SET @legacyHub = CONVERT(varchar(16), @legacyHub) + '__' + CONVERT(varchar(32), HASHBYTES('MD5', @legacyHub), 2)
-            -- If this account has a database principal ID, we know its individual creation time and so should return the legacy hub.
-            -- For Windows users admitted only through a group, since we can't determine each individual account's creation time, we check if the
-            -- generated legacy hub name actually was populated at the time of the cutoff, and if so return it.
-            -- Otherwise we can use the new naming convention
-            IF @principalID <> 0 OR EXISTS (SELECT 1 FROM GlobalSettings
-                WHERE [Name] = 'TaskHubIdentity:LegacyGroup:' + CONVERT(varchar(50), @legacyHub))
+                AND EXISTS (SELECT 1 FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:LegacyGroup:' + @legacyHub)
                 RETURN @legacyHub
         END
 
-        -- Otherwise we can use the new convention to generate the task hub name.
+        -- Normal database user: the creation date is visible, so compare that directly against the cutoff to determine if they are
+        -- a legacy user or not
+        ELSE
+        BEGIN
+            IF @created < @cutoff RETURN @legacyHub
+            IF @cutoff IS NOT NULL AND EXISTS (SELECT 1 FROM GlobalSettings
+                WHERE [Name] = 'TaskHubIdentity:User:' + CONVERT(varchar(170), @principalSID, 2))
+                RETURN @legacyHub
+        END
+
         -- The principal ID separates explicit users; the SID also distinguishes group members and reused IDs.
-        DECLARE @namePrefix varchar(16) = USER_NAME()
-        RETURN @namePrefix + '__' + CONVERT(varchar(32),
+        RETURN CONVERT(varchar(16), @userName) + '__' + CONVERT(varchar(32),
             HASHBYTES('SHA2_256', CONVERT(binary(4), @principalID) + @principalSID), 2)
     END
 
@@ -1614,39 +1635,98 @@ GO
 
 
 CREATE OR ALTER PROCEDURE __SchemaNamePlaceholder__._UpdateVersion
-    @SemanticVersion varchar(100)
+    @SemanticVersion varchar(100) = NULL,
+    @RegisterTaskHubUsers bit = 0
 AS
 BEGIN
+    DECLARE @cutoff datetime
+    IF @RegisterTaskHubUsers = 1
+    BEGIN
+        IF ISNULL(IS_ROLEMEMBER('db_owner'), 0) = 0
+            THROW 50000, 'Run task hub user registration as db_owner.', 1;
+        IF EXISTS (SELECT 1 FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:UsersComplete') RETURN
+        SELECT @cutoff = CONVERT(datetime, [Value]) FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:Cutoff'
+    END
+    ELSE IF @SemanticVersion IS NULL
+        THROW 50000, 'A semantic version is required to record a schema upgrade.', 1;
     -- Initialize once, inside the schema upgrade transaction.
-    IF NOT EXISTS (SELECT 1 FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:Cutoff')
+    ELSE IF NOT EXISTS (SELECT 1 FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:Cutoff')
     BEGIN
         -- A fresh schema has no legacy users. Store a NULL cutoff so later upgrades leave it that way.
-        DECLARE @cutoff datetime
         IF EXISTS (SELECT 1 FROM Versions)
         BEGIN
             -- Catalog creation dates are server-local datetime, not UTC.
             SET @cutoff = GETDATE()
 
-            -- Keep track of hubs that have any work at the time of cutoff.
-            -- This is necessary for the case of Windows users admitted only through a group, since their is no
-            -- individual account creation time stored for them (only for the group). We will consult this table
-            -- to determine if their generated hub name actually had work before the cutoff, and if so, treat them
-            -- as a legacy user.
-            INSERT INTO GlobalSettings ([Name], [Value])
-            SELECT 'TaskHubIdentity:LegacyGroup:' + H.[TaskHub], CAST(1 AS bit) FROM (
-                SELECT [TaskHub] FROM Instances
-                UNION SELECT [TaskHub] FROM History
-                UNION SELECT [TaskHub] FROM NewEvents
-                UNION SELECT [TaskHub] FROM NewTasks
-                UNION SELECT [TaskHub] FROM Payloads
-            ) H
+            -- Preserve which old hub names had work for group-only callers and users with hidden catalog rows.
+            -- TaskHub leads each primary key. Keep the next hub from each table so we can skip all rows for a hub in one seek.
+            DECLARE @instancesHub varchar(50) = (SELECT MIN([TaskHub]) FROM Instances)
+            DECLARE @historyHub varchar(50) = (SELECT MIN([TaskHub]) FROM History)
+            DECLARE @newEventsHub varchar(50) = (SELECT MIN([TaskHub]) FROM NewEvents)
+            DECLARE @newTasksHub varchar(50) = (SELECT MIN([TaskHub]) FROM NewTasks)
+            DECLARE @payloadsHub varchar(50) = (SELECT MIN([TaskHub]) FROM Payloads)
+            DECLARE @hub varchar(50)
+
+            WHILE 1 = 1
+            BEGIN
+                SELECT @hub = MIN(H.[TaskHub])
+                FROM (VALUES (@instancesHub), (@historyHub), (@newEventsHub), (@newTasksHub), (@payloadsHub)) H([TaskHub])
+                WHERE H.[TaskHub] IS NOT NULL
+                IF @hub IS NULL BREAK
+
+                INSERT INTO GlobalSettings ([Name], [Value]) VALUES ('TaskHubIdentity:LegacyGroup:' + @hub, CAST(1 AS bit))
+
+                -- Record a shared hub only once, then advance every table that contributed it.
+                IF @instancesHub = @hub
+                    SET @instancesHub = (SELECT MIN([TaskHub]) FROM Instances WHERE [TaskHub] > @instancesHub)
+                IF @historyHub = @hub
+                    SET @historyHub = (SELECT MIN([TaskHub]) FROM History WHERE [TaskHub] > @historyHub)
+                IF @newEventsHub = @hub
+                    SET @newEventsHub = (SELECT MIN([TaskHub]) FROM NewEvents WHERE [TaskHub] > @newEventsHub)
+                IF @newTasksHub = @hub
+                    SET @newTasksHub = (SELECT MIN([TaskHub]) FROM NewTasks WHERE [TaskHub] > @newTasksHub)
+                IF @payloadsHub = @hub
+                    SET @payloadsHub = (SELECT MIN([TaskHub]) FROM Payloads WHERE [TaskHub] > @payloadsHub)
+            END
         END
         INSERT INTO GlobalSettings ([Name], [Value]) VALUES ('TaskHubIdentity:Cutoff', @cutoff)
     END
 
-    -- Duplicates are ignored (per the schema definition of dt.Versions)
-    INSERT INTO Versions (SemanticVersion)
-    VALUES (@SemanticVersion)
+    IF @cutoff IS NOT NULL
+    BEGIN
+        -- A database-wide grant can still be overridden by a DENY on an individual user.
+        DECLARE @canSeeAllUsers bit = CASE WHEN HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') = 1
+            AND NOT EXISTS (SELECT 1 FROM sys.database_permissions D
+                WHERE D.class = 4 AND D.state = 'D' AND D.grantee_principal_id IN (SELECT principal_id FROM sys.user_token)
+                    AND NOT EXISTS (SELECT 1 FROM sys.database_principals P WHERE P.principal_id = D.major_id))
+            THEN 1 ELSE 0 END
+        IF @RegisterTaskHubUsers = 1 AND @canSeeAllUsers = 0
+            THROW 50000, 'This account cannot see every database user. Run task hub user registration as dbo.', 1;
+
+        -- Publish the SIDs and completeness marker together so a partial list is never mistaken for a complete one.
+        INSERT INTO GlobalSettings ([Name], [Value])
+        SELECT S.[Name], CAST(1 AS bit)
+        FROM (
+            SELECT 'TaskHubIdentity:User:' + CONVERT(varchar(170), P.sid, 2) AS [Name]
+            FROM sys.database_principals P
+            CROSS APPLY (VALUES (CONVERT(varchar(150), P.name COLLATE DATABASE_DEFAULT))) U(LegacyName)
+            WHERE P.type <> 'R' AND P.principal_id <> 1 AND P.sid IS NOT NULL AND P.create_date < @cutoff
+                -- On explicit registration, only add users whose legacy hubs actually had work. If they didn't,
+                -- then CurrenTaskHub() would already have given them a new hub name, so we want to keep mapping them
+                -- to the new hub. Adding them would instead revert them to the legacy hub even when the new hub may
+                -- already have work.
+                AND (@RegisterTaskHubUsers = 0 OR EXISTS (SELECT 1 FROM GlobalSettings
+                    WHERE [Name] = 'TaskHubIdentity:LegacyGroup:' + CASE WHEN LEN(U.LegacyName) > 50
+                        THEN CONVERT(varchar(16), U.LegacyName) + '__' + CONVERT(varchar(32), HASHBYTES('MD5', U.LegacyName), 2)
+                        ELSE CONVERT(varchar(50), U.LegacyName) END))
+            UNION SELECT 'TaskHubIdentity:UsersComplete' WHERE @canSeeAllUsers = 1
+        ) S
+        WHERE NOT EXISTS (SELECT 1 FROM GlobalSettings G WITH (UPDLOCK, HOLDLOCK) WHERE G.[Name] = S.[Name])
+    END
+
+    IF @RegisterTaskHubUsers = 0
+        -- Duplicates are ignored (per the schema definition of dt.Versions)
+        INSERT INTO Versions (SemanticVersion) VALUES (@SemanticVersion)
 END
 GO
 

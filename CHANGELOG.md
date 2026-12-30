@@ -4,7 +4,8 @@
 
 ### Updates
 
-* Use a readable username prefix and an account-specific suffix for new task hub keys in shared-schema mode. The upgrade keeps existing hubs and queued work in place. See the [multitenancy upgrade guidance](docs/multitenancy.md#rolling-upgrades).
+* Use a readable username prefix and an account-specific suffix for new task hub keys in shared-schema mode. The upgrade does not move queued work. See the [multitenancy upgrade guidance](docs/multitenancy.md#rolling-upgrades).
+* A restricted upgrade can leave some database users unidentified. If such a user cannot see its own catalog row and its old hub name had data, the app pauses rather than guessing which hub to use. A database owner can run `EXEC dt._UpdateVersion @RegisterTaskHubUsers = 1` once to resume it. Upgrading as `db_owner` avoids this pause.
 
 ## v1.9.0
 
