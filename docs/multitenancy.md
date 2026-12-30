@@ -22,6 +22,8 @@ Apps that use the same SQL schema also share its stored procedures and user-defi
 
 When you upgrade a shared schema to v1.9.1, existing database users keep their hubs and no jobs move. Users who already shared a hub still share it. Users created after the upgrade get the [new hub name format](taskhubs.md#configuring-task-hub-names). If a new name matches an old one under the database's collation, both refer to the same hub. No additional database permissions are needed for the upgrade.
 
+**Reusing a username:** Before v1.9.1, if you dropped the database user `Billing` and gave a different account the same username, that account used the original `Billing` hub. After the schema upgrade, a different account created as `Billing` gets its own hub with an account-specific suffix. It does not pick up jobs left in the original hub.
+
 If an app connects only through a Windows group, it keeps its old hub name only if the group was already mapped to the database and the hub contained data at upgrade time. Otherwise, the new hub name identifies the individual Windows account, not the group.
 
 A major provider release may intentionally include breaking database-contract changes. Coordinate those upgrades across every app using the schema, or configure isolated schema mode so each app can upgrade independently. Merely using separate task hubs or login credentials does not isolate schema versions.
