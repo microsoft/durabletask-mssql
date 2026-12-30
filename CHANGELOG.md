@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.9.1
+
+### Updates
+
+* Use a readable username prefix and an account-specific suffix for new task hub keys in shared-schema mode. The upgrade keeps existing hubs and queued work in place. See the [multitenancy upgrade guidance](docs/multitenancy.md#rolling-upgrades).
+
 ## v1.9.0
 
 ### Updates
