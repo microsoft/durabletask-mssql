@@ -12,13 +12,13 @@ Task hubs are also the primary unit of isolation within a database. Each table i
 
 ## Configuring task hub names
 
-By default, the provider assigns the hub based on the database user. No explicit configuration is required. To see the readable account name alongside its routing key, run this query using the app's connection (replace `dt` if you use a custom schema):
+By default, the provider assigns the hub name based on the database user. Starting in v1.9.1, new hub names look like `Billing__<suffix>`: up to 16 bytes of the username, then `__` and 32 hexadecimal digits that identify the account. The database owner still uses `dbo`. See [Multitenancy](multitenancy.md#rolling-upgrades) for existing hubs.
+
+To see which hub your app uses, run this query on its connection (replace `dt` if you use a custom schema):
 
 ```sql
 SELECT USER_NAME() AS DatabaseUser, dt.CurrentTaskHub() AS TaskHub;
 ```
-
-Newly generated keys start with up to 16 bytes of the username followed by `__` and a 32-digit hexadecimal account suffix. Use the complete returned key, not just the readable prefix. See [Multitenancy](multitenancy.md#rolling-upgrades) for how renames and existing hub assignments are handled.
 
 Automatic task hub name inference can be disabled by disabling multitenancy in the database. When multitenancy is disabled, task hubs names can be configured explicitly in the SQL provider configuration, as shown in the following examples.
 
@@ -51,7 +51,7 @@ var settings = new SqlOrchestrationServiceSettings
 
 If no task hub name is explicitly configured, the value `default` will be used. Note that any task hub name configuration is ignored when the database is in multitenancy mode (which is the default behavior).
 
-?> The database stores hub keys as `varchar(50)` (at most 50 bytes). When multitenancy is disabled, the existing application-name conversion and shortening rules are unchanged. Application names are client-supplied and are not a tenant isolation boundary.
+?> Task hub names are limited to 50 bytes. When multitenancy is disabled, long application names are still shortened to a prefix and an MD5 hash.
 
 ## Case sensitivity
 
