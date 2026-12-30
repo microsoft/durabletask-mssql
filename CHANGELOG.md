@@ -5,6 +5,8 @@
 ### Updates
 
 * Keep orchestration history reads and rewinds scoped to the current task hub.
+* `RewindTaskOrchestrationAsync` and `_RewindInstance` now report SQL error 50000 (`The instance does not exist.`) for a missing instance instead of reporting success and leaving an event and payload behind.
+* `_RewindInstance` now uses `SET XACT_ABORT ON` so a failed rewind rolls back as a unit, including child rewinds. Direct SQL callers cannot commit an enclosing transaction after a rewind error. The provider does not start an enclosing transaction.
 
 ## v1.9.0
 
