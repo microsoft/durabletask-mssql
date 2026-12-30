@@ -50,6 +50,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                 "schema-1.0.0.sql",
                 "schema-1.2.0.sql",
                 "schema-1.6.0.sql",
+                "schema-1.9.1.sql",
                 "logic.sql",
                 "permissions.sql",
             };
@@ -103,6 +104,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted("dt._UpdateVersion"))
@@ -165,6 +167,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted("dt._UpdateVersion"))
@@ -222,6 +225,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted($"{schemaName}._UpdateVersion"))
@@ -285,6 +289,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted($"{firstTestSchemaName}._UpdateVersion"))
@@ -296,6 +301,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted($"{secondTestSchemaName}._UpdateVersion"))
@@ -380,6 +386,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted("dt._UpdateVersion"))
@@ -434,6 +441,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted("dt._UpdateVersion"),
@@ -737,6 +745,51 @@ namespace DurableTask.SqlServer.Tests.Integration
             Assert.Null(await AsUser("Retired", "EXEC custom.QuerySingleOrchestration 'old-job'"));
         }
 
+        [Fact]
+        public async Task ExplicitHubMappingRestoresPendingWorkAfterUserRecreation()
+        {
+            // 1. Start a job under the automatically assigned hub. Both usernames have the same varchar prefix in this database.
+            using TestDatabase testDb = this.CreateTestDb(collation: "SQL_Latin1_General_CP1_CI_AS");
+            await this.CreateServiceWithTestDb(testDb, "custom").CreateIfNotExistsAsync();
+            var connection = new SqlConnectionStringBuilder(testDb.ConnectionString) { ApplicationName = "ConfiguredHub" };
+            Task<object> Sql(string sql) => SharedTestHelpers.ExecuteSqlAsync(this.output, sql, connection.ConnectionString);
+            Task<object> AsUser(string user, string sql) => Sql($"EXECUTE AS USER = N'{user}'; {sql}; REVERT");
+            const string AppUser = "Billing\u6d77";
+            const string OtherUser = "Billing\u5c71";
+            const string Hub = "SELECT custom.CurrentTaskHub()";
+            const string QueryPending = "EXEC custom.QuerySingleOrchestration @InstanceID = 'pending'";
+            string createAppUser = $"CREATE USER [{AppUser}] WITHOUT LOGIN; ALTER ROLE custom_runtime ADD MEMBER [{AppUser}]";
+            await Sql($@"{createAppUser}; CREATE USER [{OtherUser}] WITHOUT LOGIN;
+                ALTER ROLE custom_runtime ADD MEMBER [{OtherUser}]; ALTER ROLE db_datawriter ADD MEMBER [{OtherUser}]");
+            string oldHub = (string)await AsUser(AppUser, Hub);
+            await AsUser(AppUser, "EXEC custom.CreateInstance @Name = 'Job', @InstanceID = 'pending'");
+
+            // 2. A recreated user gets a new hub. The owner explicitly supplies the saved key to recover the pending job.
+            await Sql($"DROP USER [{AppUser}]; {createAppUser}; DENY VIEW DEFINITION TO [{AppUser}]");
+            Assert.NotEqual(oldHub, await AsUser(AppUser, Hub));
+            Assert.Null(await AsUser(AppUser, QueryPending));
+            await Sql($"INSERT INTO custom.TaskHubMappings ([UserName], [TaskHub]) VALUES (N'{AppUser}', '{oldHub}')");
+            Assert.Equal(oldHub, await AsUser(AppUser, Hub));
+            Assert.Equal("pending", await AsUser(AppUser, QueryPending));
+            Assert.Null(await AsUser(OtherUser, QueryPending));
+
+            // 3. Pinning follows the database username, not its SID, and cannot be changed by runtime or data-writer permissions.
+            await Sql($"DROP USER [{AppUser}]; {createAppUser}");
+            Assert.Equal("pending", await AsUser(AppUser, QueryPending));
+            foreach (string permission in new[] { "INSERT", "UPDATE", "DELETE" })
+            {
+                Assert.Equal(0, await AsUser(OtherUser, $"SELECT HAS_PERMS_BY_NAME('custom.TaskHubMappings', 'OBJECT', '{permission}')"));
+            }
+
+            // 4. Application-name mode ignores the pin. Removing the pin restores automatic routing without moving the job.
+            await Sql("EXEC custom.SetGlobalSetting @Name = 'TaskHubMode', @Value = 0");
+            Assert.Equal("ConfiguredHub", await AsUser(AppUser, Hub));
+            await Sql($@"EXEC custom.SetGlobalSetting @Name = 'TaskHubMode', @Value = 1;
+                DELETE FROM custom.TaskHubMappings WHERE [UserName] = N'{AppUser}'");
+            Assert.Null(await AsUser(AppUser, QueryPending));
+            Assert.Equal(oldHub, await Sql("SELECT TaskHub FROM custom.Instances WHERE InstanceID = 'pending'"));
+        }
+
         /// <summary>
         /// Verifies that the latest schema still accepts the TVP shapes published in v1.6.0.
         /// Multiple independently deployed apps can share a schema, so an upgrade by one app
@@ -885,6 +938,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                 $"{schemaName}.History",
                 $"{schemaName}.Instances",
                 $"{schemaName}.Payloads",
+                $"{schemaName}.TaskHubMappings",
                 $"{schemaName}.Versions",
             };
 

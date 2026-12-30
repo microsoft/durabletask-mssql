@@ -63,6 +63,8 @@ The upgrade holds schema locks while it records populated hubs. Keep `TaskHub` a
 
 The owner-only `@RegisterTaskHubUsers = 1` mode completes a partial SID list for populated legacy hubs without changing the cutoff or recording a version. Keep this on an existing procedure: an upgrader with `CONTROL` on the schema can alter it but cannot necessarily create a new procedure.
 
+`TaskHubMappings` is separate from the upgrade snapshot: rows are explicit routing decisions made by the table owner. Never backfill these rows or grant runtime users write access. The Unicode username key uses a binary collation so two distinct names cannot match because of the data collation or a conversion to `varchar`.
+
 The `logic.sql` and `permissions.sql` files can be modified as needed. These files are not versioned and are executed every time the application starts (Azure Durable Functions) or every time `CreateAsync` or `CreateIfNotExistsAsync` is called (Durable Task Framework).
 
 ## Testing Schema Changes

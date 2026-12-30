@@ -6,6 +6,7 @@
 
 * Use a readable username prefix and an account-specific suffix for new task hub keys in shared-schema mode. The upgrade does not move queued work. See the [multitenancy upgrade guidance](docs/multitenancy.md#rolling-upgrades).
 * A restricted upgrade can leave some database users unidentified. If such a user cannot see its own catalog row and its old hub name had data, the app pauses rather than guessing which hub to use. A database owner can run `EXEC dt._UpdateVersion @RegisterTaskHubUsers = 1` once to resume it. Upgrading as `db_owner` avoids this pause.
+* A database owner can [pin a database username to an explicitly chosen task hub](docs/multitenancy.md#pinning-a-database-user-to-a-hub) after a login remap or user recreation. The v1.9.1 migration creates the empty `TaskHubMappings` table; the provider never populates it automatically.
 
 ## v1.9.0
 

@@ -20,7 +20,7 @@ Shared schema mode is available starting in the v1.0.0 version of the MSSQL stor
 
 Apps that use the same SQL schema also share its stored procedures and user-defined table types. Provider minor and patch releases preserve these database contracts so independently deployed apps can run different provider versions during a rolling upgrade. Start with a non-production environment and upgrade all apps using the shared schema promptly.
 
-When you upgrade a shared schema to v1.9.1, no jobs move. Existing database users normally keep their hubs, including hubs they already shared. Users created after the upgrade get the [new hub name format](taskhubs.md#configuring-task-hub-names). If a new name matches an old one under the database's collation, both refer to the same hub. No additional database permissions are needed for the upgrade.
+When you upgrade a shared schema to v1.9.1, no jobs move. Existing database users normally keep their hubs, including hubs they already shared. Unmapped users created after the upgrade get the [new hub name format](taskhubs.md#configuring-task-hub-names). If a new name matches an old one under the database's collation, both refer to the same hub. The upgrade creates one empty `TaskHubMappings` table per schema. This requires `CREATE TABLE` in the database and `ALTER` on the schema. If the installer only has schema-level permissions, have a database owner apply the migration first. Runtime apps need no new permissions.
 
 **Users with restricted metadata visibility:** The upgrade saves the database security identifiers (SIDs) of users it can see. An app whose user cannot read its own `sys.database_principals` row (for example, because of `DENY VIEW DEFINITION`) can still use its saved SID to find its original hub. Running the upgrade as `db_owner` lets it register all users without granting the apps any new permissions.
 
@@ -32,11 +32,49 @@ EXEC dt._UpdateVersion @RegisterTaskHubUsers = 1;
 
 Registration restores access to populated hubs for users that predate the upgrade. A new user reusing an old name gets a separate hub. If the old hub was empty at upgrade time, an unregistered hidden user can start work immediately in a new-format hub; registration leaves that work there. For a pre-upgrade user in this last case, later restoring catalog visibility can switch the app back to the old name. Drain pending work before changing that permission.
 
-**Reusing a username:** Before v1.9.1, if you dropped the database user `Billing` and gave a different account the same username, that account used the original `Billing` hub. After the schema upgrade, a different account created as `Billing` gets its own hub with an account-specific suffix. It does not pick up jobs left in the original hub.
+**Reusing a username:** Before v1.9.1, if you dropped the database user `Billing` and gave a different account the same username, that account used the original `Billing` hub. After the schema upgrade, a different account created as `Billing` gets its own hub with an account-specific suffix unless the owner has explicitly pinned that username.
 
 If an app connects only through a Windows group, it keeps its old hub name only if it can see a group that was already mapped to the database and the hub contained data at upgrade time. Otherwise, the new hub name identifies the individual Windows account, not the group. Registering individual database users does not change this group-only rule.
 
 A major provider release may intentionally include breaking database-contract changes. Coordinate those upgrades across every app using the schema, or configure isolated schema mode so each app can upgrade independently. Merely using separate task hubs or login credentials does not isolate schema versions.
+
+#### Pinning a database user to a hub
+
+Before a restore, login remap (`ALTER USER ... WITH LOGIN`), or managed identity replacement, record `SELECT USER_NAME(), dt.CurrentTaskHub()` on the app's connection. A changed SID or principal ID can change an automatically generated hub name. To retain or recover the old assignment, stop the affected workers and have the table owner (normally `dbo`) insert the **exact database username and exact previous hub key**. For example, for an app whose old hub was literally `Billing`:
+
+```sql
+INSERT INTO dt.TaskHubMappings ([UserName], [TaskHub]) VALUES (N'Billing', 'Billing');
+```
+
+Use your schema in place of `dt`. For a generated key, supply the whole key including its suffix; the provider never guesses it or fills in mappings. Confirm `dt.CurrentTaskHub()` on the app's connection before restarting. The username match is Unicode and case-sensitive. An unlisted username follows normal routing; application-name mode ignores this table entirely. Direct writes are denied to `public`, including ordinary `db_datawriter` users. Use the table owner, not merely a member of `db_owner`, for direct edits.
+
+**Treat a pin as a grant of access to the entire hub.** It survives login remaps and recreation of the *same database username*, even for a different identity. Remove the row **before** reassigning that name to someone else. Deleting the row restores automatic routing; changing or deleting a pin does not move pending jobs or history. If two users already shared a hub, pinning one to a different hub separates future work, not the existing rows.
+
+#### Checking a group-only Microsoft Entra connection on Azure SQL
+
+The Windows group rule above checks `sys.user_token.type = 'WINDOWS GROUP'`. Azure SQL [documents `X` for an Entra group in `sys.database_principals`](https://learn.microsoft.com/sql/relational-databases/system-catalog-views/sys-database-principals-transact-sql), but [the token view](https://learn.microsoft.com/sql/relational-databases/system-catalog-views/sys-user-token-transact-sql) does not document an Entra group label. These are different columns. Don't assume the Windows rule matches an Entra connection or that a group SID identifies an individual member.
+
+Run this read-only diagnostic **on a real connection admitted only through the non-admin Entra group**, not as the administrator or through `EXECUTE AS`. It returns no usernames or raw SIDs. Optionally fill in the member's Entra object ID locally to check whether the login SID identifies the member:
+
+```sql
+DECLARE @memberObjectID uniqueidentifier = NULL;
+DECLARE @id int = DATABASE_PRINCIPAL_ID(), @loginSID varbinary(85) = SUSER_SID();
+SELECT @id AS DatabasePrincipalID,
+       (SELECT type FROM sys.database_principals WHERE principal_id = @id) AS CurrentCatalogType,
+       DATALENGTH(@loginSID) AS LoginSidBytes,
+       CASE WHEN @memberObjectID IS NULL OR @loginSID IS NULL THEN NULL
+            WHEN @loginSID = CONVERT(binary(16), @memberObjectID) THEN 1 ELSE 0 END AS LoginSidMatchesMember;
+
+SELECT T.type AS TokenType, T.usage AS TokenUsage, P.type AS CatalogType,
+       CASE WHEN T.principal_id = @id THEN 1 ELSE 0 END AS IsCurrentPrincipal,
+       CASE WHEN P.sid = T.sid THEN 1 ELSE 0 END AS TokenSidMatchesCatalog,
+       CASE WHEN @loginSID IS NULL OR T.sid IS NULL THEN NULL
+            WHEN T.sid = @loginSID THEN 1 ELSE 0 END AS TokenSidMatchesLogin
+FROM sys.user_token T
+LEFT JOIN sys.database_principals P ON P.principal_id = T.principal_id;
+```
+
+For an unpinned user in credential-based mode, `NULL` or `0` for `DatabasePrincipalID` selects the group-only branch; a nonzero ID takes a different path (`1` is `dbo`). In the group-only branch, a token type other than `WINDOWS GROUP` will not match the current legacy-group predicate. A null `LoginSidBytes` means `SUSER_SID()` supplied no SID for the generated key. Microsoft [documents a null SID for members of an Entra administrator group](https://learn.microsoft.com/azure/azure-sql/database/authentication-azure-ad-logins#microsoft-entra-group-server-principal-limitations); this does not establish what an ordinary group-only member sees. Repeat as a second group member to distinguish per-member behavior from a shared group identity.
 
 ### Enabling shared schema multitenancy
 

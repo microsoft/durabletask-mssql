@@ -45,6 +45,7 @@ DROP TABLE IF EXISTS __SchemaNamePlaceholder__.History
 DROP TABLE IF EXISTS __SchemaNamePlaceholder__.Instances
 DROP TABLE IF EXISTS __SchemaNamePlaceholder__.Payloads
 DROP TABLE IF EXISTS __SchemaNamePlaceholder__.GlobalSettings
+DROP TABLE IF EXISTS __SchemaNamePlaceholder__.TaskHubMappings
 
 -- Custom types
 DROP TYPE IF EXISTS __SchemaNamePlaceholder__.HistoryEvents

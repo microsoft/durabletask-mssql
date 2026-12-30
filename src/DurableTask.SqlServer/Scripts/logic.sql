@@ -95,6 +95,10 @@ BEGIN
 
     IF @taskHubMode = 1
     BEGIN
+        DECLARE @userName sysname = USER_NAME()
+        DECLARE @mappedHub varchar(50) = (SELECT [TaskHub] FROM __SchemaNamePlaceholder__.TaskHubMappings WHERE [UserName] = @userName)
+        IF @mappedHub IS NOT NULL RETURN @mappedHub
+
         DECLARE @principalID int = ISNULL(DATABASE_PRINCIPAL_ID(), 0)
         IF @principalID = 1 RETURN 'dbo'
 
@@ -104,7 +108,6 @@ BEGIN
         IF @principalID <> 0
             SELECT @principalSID = sid, @created = create_date FROM sys.database_principals WHERE principal_id = @principalID
 
-        DECLARE @userName sysname = USER_NAME()
         DECLARE @legacyHub varchar(50)
         IF @cutoff IS NOT NULL
         BEGIN
