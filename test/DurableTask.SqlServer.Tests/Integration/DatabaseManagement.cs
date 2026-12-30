@@ -545,8 +545,10 @@ namespace DurableTask.SqlServer.Tests.Integration
             Assert.Equal("ConfiguredHub", await Sql("SELECT dt.CurrentTaskHub()"));
         }
 
-        [Fact]
-        public async Task TaskHubUpgradePreservesExistingAssignmentsAndWork()
+        [Theory]
+        [InlineData("G")] // Windows group
+        [InlineData("X")] // Microsoft Entra group
+        public async Task TaskHubUpgradePreservesExistingAssignmentsAndWork(string groupType)
         {
             using TestDatabase testDb = this.CreateTestDb(collation: "SQL_Latin1_General_CP1_CI_AS");
             IOrchestrationService service = this.CreateServiceWithTestDb(testDb, "custom");
@@ -622,19 +624,19 @@ namespace DurableTask.SqlServer.Tests.Integration
             string replacementKey = (string)await Sql("EXECUTE AS USER = 'Billing'; SELECT custom.CurrentTaskHub(); REVERT");
             Assert.Equal(await ExpectedKeyAsync("Billing"), replacementKey);
 
-            // 8. CI has no Windows domain. Model a group-only caller using SQL roles and the member's real name and SID.
+            // 8. Use SQL roles to stand in for Windows and Entra groups in CI.
             await Sql(@"CREATE ROLE [PostCutoffGroup];
                 CREATE USER [RetiredHub] WITHOUT LOGIN;
                 ALTER ROLE custom_runtime ADD MEMBER [RetiredHub];
                 ALTER ROLE [PreCutoffGroup] ADD MEMBER [RetiredHub];
                 ALTER ROLE [PreCutoffGroup] ADD MEMBER [Shipping]");
-            const string GroupTokens = @"(SELECT principal_id, sid,
-                CASE WHEN name IN (N'PreCutoffGroup', N'PostCutoffGroup') THEN N'WINDOWS GROUP' ELSE type END AS type
-                FROM sys.user_token)";
+            string groupPrincipals = $@"(SELECT principal_id, sid, create_date,
+                CASE WHEN name IN (N'PreCutoffGroup', N'PostCutoffGroup') THEN '{groupType}' ELSE type END AS type
+                FROM sys.database_principals) P";
             string definition = (string)await Sql("SELECT OBJECT_DEFINITION(OBJECT_ID(N'custom.CurrentTaskHub'))");
             await Sql(definition.Replace("custom.CurrentTaskHub()", "custom.TestGroupOnlyHub()")
                 .Replace("DATABASE_PRINCIPAL_ID()", "0")
-                .Replace("sys.user_token", GroupTokens));
+                .Replace("sys.database_principals P", groupPrincipals));
             await Sql("GRANT EXECUTE ON OBJECT::custom.TestGroupOnlyHub TO custom_runtime");
 
             // 9. In the old group, RetiredHub had queued work at the cutoff; Shipping did not.

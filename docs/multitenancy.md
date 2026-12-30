@@ -34,7 +34,7 @@ Registration restores access to populated hubs for users that predate the upgrad
 
 **Reusing a username:** Before v1.9.1, if you dropped the database user `Billing` and gave a different account the same username, that account used the original `Billing` hub. After the schema upgrade, a different account created as `Billing` gets its own hub with an account-specific suffix unless the owner has explicitly pinned that username.
 
-If an app connects only through a Windows group, it keeps its old hub name only if it can see a group that was already mapped to the database and the hub contained data at upgrade time. Otherwise, the new hub name identifies the individual Windows account, not the group. Registering individual database users does not change this group-only rule.
+An app that connects only through a Windows or Microsoft Entra group keeps its old hub if the hub contained data at upgrade time and at least one of its visible groups was already mapped to the database. Otherwise, the app gets a new hub based on its own identity. Registering individual database users does not change this rule.
 
 A major provider release may intentionally include breaking database-contract changes. Coordinate those upgrades across every app using the schema, or configure isolated schema mode so each app can upgrade independently. Merely using separate task hubs or login credentials does not isolate schema versions.
 
@@ -49,32 +49,6 @@ INSERT INTO dt.TaskHubMappings ([UserName], [TaskHub]) VALUES (N'Billing', 'Bill
 Use your schema in place of `dt`. For a generated key, supply the whole key including its suffix; the provider never guesses it or fills in mappings. Confirm `dt.CurrentTaskHub()` on the app's connection before restarting. The username match is Unicode and case-sensitive. An unlisted username follows normal routing; application-name mode ignores this table entirely. Direct writes are denied to `public`, including ordinary `db_datawriter` users. Use the table owner, not merely a member of `db_owner`, for direct edits.
 
 **Treat a pin as a grant of access to the entire hub.** It survives login remaps and recreation of the *same database username*, even for a different identity. Remove the row **before** reassigning that name to someone else. Deleting the row restores automatic routing; changing or deleting a pin does not move pending jobs or history. If two users already shared a hub, pinning one to a different hub separates future work, not the existing rows.
-
-#### Checking a group-only Microsoft Entra connection on Azure SQL
-
-The Windows group rule above checks `sys.user_token.type = 'WINDOWS GROUP'`. Azure SQL [documents `X` for an Entra group in `sys.database_principals`](https://learn.microsoft.com/sql/relational-databases/system-catalog-views/sys-database-principals-transact-sql), but [the token view](https://learn.microsoft.com/sql/relational-databases/system-catalog-views/sys-user-token-transact-sql) does not document an Entra group label. These are different columns. Don't assume the Windows rule matches an Entra connection or that a group SID identifies an individual member.
-
-Run this read-only diagnostic **on a real connection admitted only through the non-admin Entra group**, not as the administrator or through `EXECUTE AS`. It returns no usernames or raw SIDs. Optionally fill in the member's Entra object ID locally to check whether the login SID identifies the member:
-
-```sql
-DECLARE @memberObjectID uniqueidentifier = NULL;
-DECLARE @id int = DATABASE_PRINCIPAL_ID(), @loginSID varbinary(85) = SUSER_SID();
-SELECT @id AS DatabasePrincipalID,
-       (SELECT type FROM sys.database_principals WHERE principal_id = @id) AS CurrentCatalogType,
-       DATALENGTH(@loginSID) AS LoginSidBytes,
-       CASE WHEN @memberObjectID IS NULL OR @loginSID IS NULL THEN NULL
-            WHEN @loginSID = CONVERT(binary(16), @memberObjectID) THEN 1 ELSE 0 END AS LoginSidMatchesMember;
-
-SELECT T.type AS TokenType, T.usage AS TokenUsage, P.type AS CatalogType,
-       CASE WHEN T.principal_id = @id THEN 1 ELSE 0 END AS IsCurrentPrincipal,
-       CASE WHEN P.sid = T.sid THEN 1 ELSE 0 END AS TokenSidMatchesCatalog,
-       CASE WHEN @loginSID IS NULL OR T.sid IS NULL THEN NULL
-            WHEN T.sid = @loginSID THEN 1 ELSE 0 END AS TokenSidMatchesLogin
-FROM sys.user_token T
-LEFT JOIN sys.database_principals P ON P.principal_id = T.principal_id;
-```
-
-For an unpinned user in credential-based mode, `NULL` or `0` for `DatabasePrincipalID` selects the group-only branch; a nonzero ID takes a different path (`1` is `dbo`). In the group-only branch, a token type other than `WINDOWS GROUP` will not match the current legacy-group predicate. A null `LoginSidBytes` means `SUSER_SID()` supplied no SID for the generated key. Microsoft [documents a null SID for members of an Entra administrator group](https://learn.microsoft.com/azure/azure-sql/database/authentication-azure-ad-logins#microsoft-entra-group-server-principal-limitations); this does not establish what an ordinary group-only member sees. Repeat as a second group member to distinguish per-member behavior from a shared group identity.
 
 ### Enabling shared schema multitenancy
 

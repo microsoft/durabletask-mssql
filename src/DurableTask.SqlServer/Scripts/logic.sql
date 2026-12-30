@@ -142,15 +142,14 @@ BEGIN
             END
         END
 
-        -- Windows group-only users have no individual principal ID, only a principal ID for the group. At best we can determine the
-        -- creation time of the group. If any of the caller's groups predate the cutoff, and if the legacy hub was recorded as having
-        -- work before the cutoff, then we assume that the caller is a legacy user and return the legacy hub name
+        -- These callers have no individual database user. Keep a populated hub only if a Windows (G)
+        -- or Microsoft Entra (X) group in the caller's token was in the database before the upgrade.
         ELSE IF @principalID = 0
         BEGIN
             SET @principalSID = SUSER_SID()
             IF @cutoff IS NOT NULL AND EXISTS (SELECT 1 FROM sys.user_token T JOIN sys.database_principals P
                 ON P.principal_id = T.principal_id AND P.sid = T.sid
-                WHERE T.type = 'WINDOWS GROUP' AND P.create_date < @cutoff)
+                WHERE P.type IN ('G', 'X') AND P.create_date < @cutoff)
                 AND EXISTS (SELECT 1 FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:LegacyGroup:' + @legacyHub)
                 RETURN @legacyHub
         END
