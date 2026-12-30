@@ -8,11 +8,11 @@ One of the goals for the Microsoft SQL provider for the Durable Task Framework (
 
 Note that there are two modes for multi-tenancy, _shared schema_ mode and _isolated schema_ mode.
 
-?> Multitenancy in the current version of the SQL provider prevents one tenant from accessing data that belongs to another tenant. However, it doesn't provide isolation for shared resources within a database, such as memory or CPU. If this kind of strict resource isolation is required, then each tenant should instead be separated into its own database.
+?> Task hubs isolate data, not shared database resources such as memory or CPU. Use a separate database for each tenant if you need resource isolation.
 
 ## Shared schema mode
 
-Shared schema multitenancy works by isolating each app into a separate [task hub](taskhubs.md). The current task hub is determined by the credentials used to log into the database. For example, if your app connects to a Microsoft SQL database using **dbo** credentials (the default, built-in admin user for most databases), then the name of the connected task hub will be "dbo". Task hubs provide data isolation, ensuring that two users in the same database will not be able to access each other's data.
+In shared schema mode, the effective database user determines which [task hub](taskhubs.md) an app uses. Apps that use the same database user share a hub; provision a separate database user for each tenant. The database owner (`dbo`) uses the hub `dbo`.
 
 Shared schema mode is available starting in the v1.0.0 version of the MSSQL storage provider. The benefit of this mode is that fewer database objects need to be created in the database. It also enables high-privileged user accounts to write SQL queries that span multiple tenants. The downside of this mode is that schema updates must be applied to all tenants at once, which increases the risk associated with schema upgrades.
 
@@ -20,11 +20,25 @@ Shared schema mode is available starting in the v1.0.0 version of the MSSQL stor
 
 Apps that use the same SQL schema also share its stored procedures and user-defined table types. Provider minor and patch releases preserve these database contracts so independently deployed apps can run different provider versions during a rolling upgrade. Start with a non-production environment and upgrade all apps using the shared schema promptly.
 
+Starting in v1.9.1, the provider records a cutoff when upgrading an existing schema. An individual database user created before that cutoff keeps the username-based naming rule for the lifetime of the account. As before, renaming the user changes the name used to find its hub; no jobs are moved to the new name. The upgrade uses the usual schema deployment permissions: it does not need to list other database users or require a separate DBA step.
+
+The comparison uses SQL Server's local creation timestamps. A user with the same timestamp as the cutoff gets a generated key. If the server clock moves backward across the cutoff, an account created afterward can appear to predate the upgrade.
+
+The upgrade does not move or delete orchestration data. **If two existing database users already share a hub, they continue sharing it, including future work.** Separating such users requires an administrator to establish ownership of their work; the provider does not guess.
+
+Windows group-only callers are not individually listed in the database user catalog. Old work rows contain a hub name, not the individual caller's SID. A member of a database group created before the cutoff can still reach a populated legacy hub under their old username-based key. Otherwise the generated key uses the **individual Windows account's SID**, not the group's SID. Provision an individual database user for each new tenant rather than adding tenants to a grandfathered group.
+
+For users created after the cutoff, a hub key has a readable name prefix and an **account-specific suffix**, for example `Billing__<32 hex digits>`. The prefix uses up to 16 bytes of the database username in the database's `varchar` encoding. The suffix is derived from the database principal ID and security identifier (SID), not the name. Workers connecting as the same account share a hub; giving a different account the same name does not give it the same suffix. On a fresh schema, all users except `dbo` use the new rule. It applies to all clients of the upgraded schema, including older provider versions.
+
+Renaming the database user does not move any work. For example, renaming `Billing` to `Finance` changes the prefix but keeps the account suffix. Workers then poll `Finance__<suffix>`, while pending work stays in `Billing__<suffix>`. A rename that leaves the stored prefix unchanged does not change the key. Dropping and recreating a user is not a supported way to recover its hub: SQL Server can reuse principal IDs, and a user mapped to the same login can retain its SID.
+
+The provider does not check generated keys against legacy hub names: if a generated key and a legacy name compare equal under the database collation, they refer to the same hub.
+
 A major provider release may intentionally include breaking database-contract changes. Coordinate those upgrades across every app using the schema, or configure isolated schema mode so each app can upgrade independently. Merely using separate task hubs or login credentials does not isolate schema versions.
 
 ### Enabling shared schema multitenancy
 
-Shared schema multitenancy is enabled by default. When using shared schema multitenacy, you do not (and should not) configure a task hub name in code or configuration. Instead, the SQL login username (from the [`USER_NAME()`](https://docs.microsoft.com/sql/t-sql/functions/user-name-transact-sql) SQL function) is automatically used as the task hub name (for example, `dbo`).
+Shared schema multitenancy is enabled by default. Do not configure a task hub name in code or configuration for this mode. To see the assigned hub, connect as the app's database user and run `SELECT dt.CurrentTaskHub()` (replace `dt` if you use a custom schema). Treat the returned key as opaque.
 
 The following T-SQL can be used to _disable_ shared schema multitenancy:
 
@@ -100,5 +114,3 @@ GO
 ```
 
 Each tenant should then use a SQL connection string with the above login credentials for their assigned user account. See [this SQL Server documentation](https://docs.microsoft.co/sql/relational-databases/security/authentication-access/create-a-database-user) for more information about how to create and manage database users.
-
-?> Task hub names are limited to 50 characters. When multitenancy is enabled, the username is used as the task hub name. If the username exceeds 50 characters, the task hub name value used in the database will be a truncated version of the username followed by an MD5 hash of the full username.

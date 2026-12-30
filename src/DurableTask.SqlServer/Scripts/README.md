@@ -57,6 +57,10 @@ The `PublishedV1_6_0TableValuedParameterContractsRemainCompatible` integration t
 
 ## Changing Stored Procedures or Permissions
 
+`CurrentTaskHub()` is a persisted routing contract. When v1.9.1 first runs `_UpdateVersion`, it records a cutoff in the same server-local `datetime` as `sys.database_principals.create_date` and marks populated legacy hub names for Windows group-only callers. A fresh schema stores a null cutoff. Only creation dates strictly before the cutoff qualify for legacy routing; a tie uses the generated key. The upgrade does not enumerate users. Do not refresh the cutoff or the populated-hub snapshot on startup, or change the generated key format: doing so changes which persisted work a caller can see. Keep application-name mode independent of database-user assignments.
+
+A generated key fits `varchar(50)`: up to 16 bytes of the current username, `__`, and the first 32 hex digits of SHA-256 over the four-byte big-endian database principal ID followed by the full binary SID. For Windows group-only callers, use zero for the ID and the individual login SID. Only the readable prefix can be truncated or lose characters in the database encoding; that conversion does not affect the account suffix.
+
 The `logic.sql` and `permissions.sql` files can be modified as needed. These files are not versioned and are executed every time the application starts (Azure Durable Functions) or every time `CreateAsync` or `CreateIfNotExistsAsync` is called (Durable Task Framework).
 
 ## Testing Schema Changes

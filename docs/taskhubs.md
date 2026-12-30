@@ -12,7 +12,13 @@ Task hubs are also the primary unit of isolation within a database. Each table i
 
 ## Configuring task hub names
 
-By default, the name of a task hub is the name of the database user. No explicit configuration is required. For more information, see the [Multitenancy](multitenancy.md) topic.
+By default, the provider assigns the hub based on the database user. No explicit configuration is required. To see the readable account name alongside its routing key, run this query using the app's connection (replace `dt` if you use a custom schema):
+
+```sql
+SELECT USER_NAME() AS DatabaseUser, dt.CurrentTaskHub() AS TaskHub;
+```
+
+Newly generated keys start with up to 16 bytes of the username followed by `__` and a 32-digit hexadecimal account suffix. Use the complete returned key, not just the readable prefix. See [Multitenancy](multitenancy.md#rolling-upgrades) for how renames and existing hub assignments are handled.
 
 Automatic task hub name inference can be disabled by disabling multitenancy in the database. When multitenancy is disabled, task hubs names can be configured explicitly in the SQL provider configuration, as shown in the following examples.
 
@@ -45,7 +51,7 @@ var settings = new SqlOrchestrationServiceSettings
 
 If no task hub name is explicitly configured, the value `default` will be used. Note that any task hub name configuration is ignored when the database is in multitenancy mode (which is the default behavior).
 
-?> Task hub names are limited to 50 characters. If the specified task hub name exceeds 50 characters, it will be truncated and suffixed with an MD5 hash of the full task hub name to keep it within 50 characters. This behavior applies both to task hubs inferred from database usernames and explicitly configured task hub names.
+?> The database stores hub keys as `varchar(50)` (at most 50 bytes). When multitenancy is disabled, the existing application-name conversion and shortening rules are unchanged. Application names are client-supplied and are not a tenant isolation boundary.
 
 ## Case sensitivity
 

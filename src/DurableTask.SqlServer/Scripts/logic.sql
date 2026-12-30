@@ -93,12 +93,62 @@ BEGIN
     -- 1: Task hub names are inferred from the user credential
     DECLARE @taskHubMode sql_variant = (SELECT TOP 1 [Value] FROM GlobalSettings WHERE [Name] = 'TaskHubMode');
 
-    DECLARE @taskHub varchar(150)
+    IF @taskHubMode = 1
+    BEGIN
+        DECLARE @principalID int = ISNULL(DATABASE_PRINCIPAL_ID(), 0)
+        IF @principalID = 1 RETURN 'dbo'
 
+        DECLARE @cutoff datetime = (SELECT CONVERT(datetime, [Value]) FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:Cutoff')
+        DECLARE @principalSID varbinary(85)
+        DECLARE @useLegacyName bit = 0
+
+        -- Try to determine if this account was created before the cutoff date and has a legacy hub name using
+        -- the old naming convention.
+        IF @principalID = 0
+        BEGIN
+            SET @principalSID = SUSER_SID()
+
+            -- A Windows user admitted only through a group may not have an individual database principal ID, so we cannot
+            -- check whether the user was created before the cutoff date.
+            -- At best we can check if one of the caller's Windows groups was created before the cutoff date.
+            IF EXISTS (SELECT 1 FROM sys.user_token T JOIN sys.database_principals P
+                ON P.principal_id = T.principal_id AND P.sid = T.sid
+                WHERE T.type = 'WINDOWS GROUP' AND P.create_date < @cutoff)
+                SET @useLegacyName = 1
+        END
+        ELSE
+        BEGIN
+            -- Otherwise this account has a database principal ID. Again, check if it was created before the cutoff date.
+            SELECT @principalSID = P.sid, @useLegacyName = CASE WHEN P.create_date < @cutoff THEN 1 ELSE 0 END
+            FROM sys.database_principals P WHERE P.principal_id = @principalID
+        END
+
+        IF @useLegacyName = 1
+        BEGIN
+            DECLARE @legacyHub varchar(150) = ISNULL(USER_NAME(), 'default')
+            -- Use the legacy convention for generating the hub name.
+            -- This can lead to collisions if two hub names share the same 150-byte prefix
+            IF LEN(@legacyHub) > 50
+                SET @legacyHub = CONVERT(varchar(16), @legacyHub) + '__' + CONVERT(varchar(32), HASHBYTES('MD5', @legacyHub), 2)
+            -- If this account has a database principal ID, we know its individual creation time and so should return the legacy hub.
+            -- For Windows users admitted only through a group, since we can't determine each individual account's creation time, we check if the
+            -- generated legacy hub name actually was populated at the time of the cutoff, and if so return it.
+            -- Otherwise we can use the new naming convention
+            IF @principalID <> 0 OR EXISTS (SELECT 1 FROM GlobalSettings
+                WHERE [Name] = 'TaskHubIdentity:LegacyGroup:' + CONVERT(varchar(50), @legacyHub))
+                RETURN @legacyHub
+        END
+
+        -- Otherwise we can use the new convention to generate the task hub name.
+        -- The principal ID separates explicit users; the SID also distinguishes group members and reused IDs.
+        DECLARE @namePrefix varchar(16) = USER_NAME()
+        RETURN @namePrefix + '__' + CONVERT(varchar(32),
+            HASHBYTES('SHA2_256', CONVERT(binary(4), @principalID) + @principalSID), 2)
+    END
+
+    DECLARE @taskHub varchar(150)
     IF @taskHubMode = 0
         SET @taskHub = APP_NAME()
-    IF @taskHubMode = 1
-        SET @taskHub = USER_NAME()
 
     IF @taskHub IS NULL
         SET @taskHub = 'default'
@@ -613,6 +663,9 @@ CREATE OR ALTER PROCEDURE __SchemaNamePlaceholder__.SetGlobalSetting
     @Value sql_variant
 AS
 BEGIN
+    IF @Name LIKE 'TaskHubIdentity:%'
+        THROW 50000, 'Task hub identity metadata is managed by the schema upgrade.', 1;
+
     BEGIN TRANSACTION
  
     UPDATE GlobalSettings WITH (UPDLOCK, HOLDLOCK)
@@ -1564,6 +1617,33 @@ CREATE OR ALTER PROCEDURE __SchemaNamePlaceholder__._UpdateVersion
     @SemanticVersion varchar(100)
 AS
 BEGIN
+    -- Initialize once, inside the schema upgrade transaction.
+    IF NOT EXISTS (SELECT 1 FROM GlobalSettings WHERE [Name] = 'TaskHubIdentity:Cutoff')
+    BEGIN
+        -- A fresh schema has no legacy users. Store a NULL cutoff so later upgrades leave it that way.
+        DECLARE @cutoff datetime
+        IF EXISTS (SELECT 1 FROM Versions)
+        BEGIN
+            -- Catalog creation dates are server-local datetime, not UTC.
+            SET @cutoff = GETDATE()
+
+            -- Keep track of hubs that have any work at the time of cutoff.
+            -- This is necessary for the case of Windows users admitted only through a group, since their is no
+            -- individual account creation time stored for them (only for the group). We will consult this table
+            -- to determine if their generated hub name actually had work before the cutoff, and if so, treat them
+            -- as a legacy user.
+            INSERT INTO GlobalSettings ([Name], [Value])
+            SELECT 'TaskHubIdentity:LegacyGroup:' + H.[TaskHub], CAST(1 AS bit) FROM (
+                SELECT [TaskHub] FROM Instances
+                UNION SELECT [TaskHub] FROM History
+                UNION SELECT [TaskHub] FROM NewEvents
+                UNION SELECT [TaskHub] FROM NewTasks
+                UNION SELECT [TaskHub] FROM Payloads
+            ) H
+        END
+        INSERT INTO GlobalSettings ([Name], [Value]) VALUES ('TaskHubIdentity:Cutoff', @cutoff)
+    END
+
     -- Duplicates are ignored (per the schema definition of dt.Versions)
     INSERT INTO Versions (SemanticVersion)
     VALUES (@SemanticVersion)
