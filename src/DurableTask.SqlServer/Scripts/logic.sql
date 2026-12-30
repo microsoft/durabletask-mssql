@@ -433,7 +433,8 @@ BEGIN
         @ParentInstanceID = [ParentInstanceID],
         @Version = [Version],
         @Tags = [Tags]
-    FROM Instances WHERE [InstanceID] = @InstanceID
+    FROM Instances
+    WHERE [TaskHub] = @TaskHub AND [InstanceID] = @InstanceID
 
     SELECT
         H.[InstanceID],
@@ -1738,6 +1739,8 @@ CREATE OR ALTER PROCEDURE __SchemaNamePlaceholder__._RewindInstance
     @Reason varchar(max) = NULL
 AS
 BEGIN
+    -- Roll back the entire rewind if a recursive call fails.
+    SET XACT_ABORT ON
     BEGIN TRANSACTION
 
     EXEC __SchemaNamePlaceholder__._RewindInstanceRecursive @InstanceID, @Reason
@@ -1766,7 +1769,11 @@ BEGIN
     FROM Instances existing WITH (HOLDLOCK)
     WHERE [TaskHub] = @TaskHub AND [InstanceID] = @InstanceID
 
-    -- Instance IDs can be overwritten only if the orchestration is in a terminal state
+    IF @existingStatus IS NULL
+    BEGIN
+        THROW 50000, 'The instance does not exist.', 1;
+    END
+
     IF @existingStatus NOT IN ('Failed')
     BEGIN
         DECLARE @msg nvarchar(4000) = FORMATMESSAGE('Cannot rewind instance with ID ''%s'' because it is not in a ''Failed'' state, but in ''%s'' state.', @InstanceID, @existingStatus);
@@ -1844,7 +1851,8 @@ BEGIN
         FROM Instances i
           JOIN History h ON i.[TaskHub] = h.[TaskHub] AND i.[InstanceID] = h.[InstanceID]
           JOIN @eventsInFailure e ON e.[TaskID] = h.[TaskID]
-        WHERE i.[ParentInstanceID] = @InstanceID 
+        WHERE i.[TaskHub] = @TaskHub
+          AND i.[ParentInstanceID] = @InstanceID
           AND h.[EventType] = 'ExecutionStarted'
           AND e.[EventType] = 'SubOrchestrationInstanceFailed'
 
