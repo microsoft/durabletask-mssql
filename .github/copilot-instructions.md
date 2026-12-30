@@ -38,6 +38,12 @@ The provider persists orchestration and entity state, coordinates distributed wo
 - Use explicit column lists for inserts and projections. New physical table columns must be nullable or have safe defaults so older clients continue to work.
 - Preserve established transaction table-access order, locking hints, and indexes unless a measured and tested change requires otherwise.
 
+### Task hub isolation
+
+Instance IDs are unique only within a [task hub](../docs/taskhubs.md). When adding or changing runtime SQL, scope reads and writes of hub-owned data to the caller's `CurrentTaskHub()`. Check joins, subqueries, and recursive calls too: matching two rows on `TaskHub` does not by itself restrict them to the caller's hub.
+
+When testing hub-scoped behavior, use the same instance ID in two hubs sharing a schema. Verify that reads return the caller's data and that writes leave the other hub unchanged.
+
 ### Published TVPs are immutable compatibility contracts
 
 Published table-valued parameters are wire contracts for independently deployed apps sharing a database schema. Never change or recreate a published TVP in a minor or patch release, even to add a nullable column. Prefer scalar parameters or a versioned TVP and procedure, retain old contracts during rolling upgrades, and keep version-specific compatibility test baselines frozen.

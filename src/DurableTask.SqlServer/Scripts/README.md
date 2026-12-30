@@ -62,10 +62,11 @@ The `logic.sql` and `permissions.sql` files can be modified as needed. These fil
 ## Testing Schema Changes
 
 There are several tests which validate the database schema included in this project. Most of these tests are in the [`DatabaseManagement.cs`](../../../test/DurableTask.SqlServer.Tests/Integration/DatabaseManagement.cs) file.
-When making schema changes, some of those tests will fail and will need to be updated. Some updates include:
+`ValidateDatabaseSchemaAsync` compares the version recorded in the database with `DTUtils.ExtensionVersion`, which comes from [the provider version in `src/common.props`](../../common.props). A version bump alone requires no test edits.
+
+When adding a `schema-x.y.z.sql` migration:
 
 * Multiple test methods (`CanCreateAndDropSchema`, `CanCreateAndDropMultipleSchemas`, `CanCreateIfNotExists`, etc.) will need to be updated to list the new `schema-x.y.z.sql` script file name.
-* The `ValidateDatabaseSchemaAsync` method will need to be updated to check for the newest schema version number.
 * The log assertions in `ValidateUpgradedOrchestrations` ([UpgradeTests.cs](../../../test/DurableTask.SqlServer.Tests/Integration/UpgradeTests.cs)) will need to list the new `schema-x.y.z.sql` script file name, since an upgrade from an older database executes every newer schema script in order.
 
 ## Testing Database Upgrades

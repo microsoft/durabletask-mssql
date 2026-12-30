@@ -5,6 +5,7 @@ namespace DurableTask.SqlServer.Tests.Integration
 {
     using System;
     using System.Collections.Generic;
+    using System.Data;
     using System.Diagnostics;
     using System.Linq;
     using System.Threading;
@@ -12,9 +13,9 @@ namespace DurableTask.SqlServer.Tests.Integration
     using DurableTask.Core;
     using DurableTask.Core.Exceptions;
     using DurableTask.Core.History;
-    using DurableTask.Core.Middleware;
     using DurableTask.SqlServer.Tests.Logging;
     using DurableTask.SqlServer.Tests.Utils;
+    using Microsoft.Data.SqlClient;
     using Moq;
     using Newtonsoft.Json;
     using Newtonsoft.Json.Linq;
@@ -556,6 +557,95 @@ namespace DurableTask.SqlServer.Tests.Integration
                 JArray.Parse(historyJson),
                 e => e.Value<int>("EventType") == (int)EventType.GenericEvent
                     && e.Value<string>("Data") == LargeUtf8Payload);
+        }
+
+        [Fact]
+        public async Task InstanceHistoryUsesCurrentTaskHubMetadata()
+        {
+            string childId = Guid.NewGuid().ToString("N");
+            var otherHub = new TestService(this.outputHelper);
+            await otherHub.InitializeAsync();
+            try
+            {
+                var runs = new List<(TestService Hub, TestInstance<string> Parent, string Version)>();
+                foreach ((TestService hub, string version) in new[] { (this.testService, "1"), (otherHub, "2") })
+                {
+                    hub.RegisterInlineOrchestration<string, string>("Child", version, (ctx, input) => Task.FromResult(input));
+                    TestInstance<string> parent = await hub.RunOrchestrationWithTags<string, string>(
+                        "done", "Parent", new Dictionary<string, string> { ["version"] = version },
+                        (ctx, input) => ctx.CreateSubOrchestrationInstance<string>("Child", version, childId, input));
+                    await parent.WaitForCompletion(expectedOutput: "done");
+                    runs.Add((hub, parent, version));
+                }
+
+                foreach ((TestService hub, TestInstance<string> parent, string version) in runs)
+                {
+                    string history = await hub.OrchestrationServiceMock.Object.GetOrchestrationHistoryAsync(childId, null);
+                    JToken started = Assert.Single(JArray.Parse(history), e => e.Value<int>("EventType") == (int)EventType.ExecutionStarted);
+                    Assert.Equal(parent.InstanceId, (string)started.SelectToken("ParentInstance.OrchestrationInstance.InstanceId"));
+                    Assert.Equal(version, (string)started["Version"]);
+                    Assert.Equal(version, (string)started["Tags"]["version"]);
+                }
+            }
+            finally
+            {
+                await otherHub.DisposeAsync();
+            }
+        }
+
+        [Fact]
+        public async Task RewindProcessesOnlyChildrenInCurrentTaskHub()
+        {
+            string parentId = Guid.NewGuid().ToString("N");
+            string childId = Guid.NewGuid().ToString("N");
+            var otherHub = new TestService(this.outputHelper);
+            await otherHub.InitializeAsync();
+            try
+            {
+                foreach (TestService hub in new[] { this.testService, otherHub })
+                {
+                    hub.RegisterInlineOrchestration<string, string>("Child", (ctx, input) => throw new InvalidOperationException("Child failed"));
+                    TestInstance<string> parent = await hub.RunOrchestration<string, string>(
+                        null, "Parent", string.Empty, parentId,
+                        (ctx, input) => ctx.CreateSubOrchestrationInstance<string>("Child", string.Empty, childId, input));
+                    await parent.WaitForCompletion(expectedStatus: OrchestrationStatus.Failed);
+                }
+
+                // Keep the service available to clients without dispatching the rewound work.
+                await this.testService.StopWorkerAsync(isForced: true);
+                SqlOrchestrationService service = this.testService.OrchestrationServiceMock.Object;
+                await service.StartAsync();
+                await service.RewindTaskOrchestrationAsync(parentId, "retry");
+                foreach (string id in new[] { parentId, childId })
+                {
+                    Assert.Equal(OrchestrationStatus.Pending, (await this.testService.GetOrchestrationStateAsync(id)).OrchestrationStatus);
+                    Assert.Equal(OrchestrationStatus.Failed, (await otherHub.GetOrchestrationStateAsync(id)).OrchestrationStatus);
+                }
+            }
+            finally
+            {
+                await otherHub.DisposeAsync();
+            }
+        }
+
+        [Fact]
+        public async Task RewindRejectsMissingInstanceWithoutSideEffects()
+        {
+            string instanceId = Guid.NewGuid().ToString("N");
+            string hub = await this.testService.GetTaskHubNameAsync();
+            await using var connection = new SqlConnection(this.testService.TestCredentialConnectionString);
+            await connection.OpenAsync();
+            await using SqlCommand command = connection.CreateCommand();
+            command.CommandText = "EXEC dt._RewindInstance @InstanceID";
+            command.Parameters.Add("@InstanceID", SqlDbType.VarChar, 100).Value = instanceId;
+            SqlException error = await Assert.ThrowsAsync<SqlException>(() => command.ExecuteNonQueryAsync());
+            Assert.Equal(50000, error.Number);
+
+            command.CommandText = "SELECT @@TRANCOUNT";
+            Assert.Equal(0, await command.ExecuteScalarAsync());
+            Assert.Equal(0, await SharedTestHelpers.ExecuteSqlAsync(this.outputHelper, $@"
+                SELECT (SELECT COUNT(*) FROM dt.Payloads WHERE TaskHub = '{hub}' AND InstanceID = '{instanceId}')
+                     + (SELECT COUNT(*) FROM dt.NewEvents WHERE TaskHub = '{hub}' AND InstanceID = '{instanceId}')"));
         }
 
         [Theory]
