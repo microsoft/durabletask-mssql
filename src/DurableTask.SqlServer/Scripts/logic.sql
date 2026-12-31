@@ -106,7 +106,14 @@ BEGIN
         DECLARE @principalSID varbinary(85)
         DECLARE @created datetime
         IF @principalID <> 0
-            SELECT @principalSID = sid, @created = create_date FROM sys.database_principals WHERE principal_id = @principalID
+        BEGIN
+            -- On a fresh install we only need the SQL user's SID.
+            IF @cutoff IS NULL
+                SELECT @principalSID = sid FROM sys.user_token WHERE principal_id = @principalID AND type = 'SQL USER'
+
+            IF @principalSID IS NULL
+                SELECT @principalSID = sid, @created = create_date FROM sys.database_principals WHERE principal_id = @principalID
+        END
 
         DECLARE @legacyHub varchar(50)
         IF @cutoff IS NOT NULL
