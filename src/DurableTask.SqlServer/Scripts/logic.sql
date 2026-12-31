@@ -107,10 +107,12 @@ BEGIN
         DECLARE @created datetime
         IF @principalID <> 0
         BEGIN
-            -- On a fresh install we only need the SQL user's SID.
+            -- Schemas first created on v1.9.1 or later keep a NULL cutoff, even after upgrades.
+            -- They have no legacy users, so we only need the SQL user's SID.
             IF @cutoff IS NULL
                 SELECT @principalSID = sid FROM sys.user_token WHERE principal_id = @principalID AND type = 'SQL USER'
 
+            -- Schemas upgraded from v1.9.0 or earlier also need the user's creation date.
             IF @principalSID IS NULL
                 SELECT @principalSID = sid, @created = create_date FROM sys.database_principals WHERE principal_id = @principalID
         END
