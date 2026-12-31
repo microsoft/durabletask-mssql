@@ -435,6 +435,7 @@ namespace DurableTask.SqlServer.Tests.Integration
         [Fact]
         public async Task DuplicateCheckpointAbortsSession()
         {
+            // 1. Keep the session open after the first event.
             TaskCompletionSource<string> tcs = null;
 
             TestInstance<string> instance = await this.testService.RunOrchestration<string, string>(
@@ -442,7 +443,6 @@ namespace DurableTask.SqlServer.Tests.Integration
                 orchestrationName: nameof(DuplicateCheckpointAbortsSession),
                 implementation: async (ctx, _) =>
                 {
-                    // Two events keep the instance running (and its lock kept) after the first one.
                     tcs = new TaskCompletionSource<string>();
                     string first = await tcs.Task;
                     tcs = new TaskCompletionSource<string>();
@@ -451,18 +451,19 @@ namespace DurableTask.SqlServer.Tests.Integration
                 },
                 onEvent: (ctx, name, value) => tcs.TrySetResult(JsonConvert.DeserializeObject<string>(value)));
 
+            // 2. Remember which session holds the lock.
             await instance.WaitForStart();
-            await this.WaitForLockToBeHeldAsync(instance.InstanceId, TimeSpan.FromSeconds(10));
+            string originalOwner = await this.WaitForLockToBeHeldAsync(instance.InstanceId, TimeSpan.FromSeconds(10));
 
-            // Occupy the history slot the session's next checkpoint will write, as a concurrent
-            // execution would, so that checkpoint fails with a primary key violation.
+            // 3. Force a duplicate checkpoint on the first event.
             await SharedTestHelpers.OccupyNextHistorySlotAsync(this.output, instance.InstanceId);
-
             await instance.RaiseEventAsync("First", "1");
 
-            // The session must end and release its lock right away rather than keep running on
-            // state that was never persisted until the 15s idle timeout lets it go.
-            await this.WaitForLockToBeReleasedAsync(instance.InstanceId, TimeSpan.FromSeconds(5));
+            // 4. The original session must release the lock before the 15-second idle timeout.
+            await this.WaitForLockToBeReleasedAsync(
+                instance.InstanceId,
+                TimeSpan.FromSeconds(5),
+                originalOwner);
 
             this.testService.LogProvider.TryGetLogs("DurableTask.Core", out var coreLogs);
             Assert.Contains(
@@ -470,7 +471,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                 entry => entry.Message != null &&
                     entry.Message.Contains($"Checkpoint for instance '{instance.InstanceId}' was rejected as a duplicate execution."));
 
-            // "1,2" requires "First" to survive the rolled-back checkpoint and be replayed exactly once.
+            // 5. Check that the first event was replayed exactly once.
             await instance.RaiseEventAsync("Second", "2");
             await instance.WaitForCompletion(
                 timeout: TimeSpan.FromSeconds(20),
@@ -589,14 +590,18 @@ END CATCH";
                 $"Instance '{instanceId}' lock was not held within {timeout.TotalSeconds}s — extended session did not engage.");
         }
 
-        async Task WaitForLockToBeReleasedAsync(string instanceId, TimeSpan timeout)
+        async Task WaitForLockToBeReleasedAsync(
+            string instanceId,
+            TimeSpan timeout,
+            string originalOwner = null)
         {
             timeout = timeout.AdjustForDebugging();
             Stopwatch sw = Stopwatch.StartNew();
             while (sw.Elapsed < timeout)
             {
                 string lockedBy = await this.GetLockedByAsync(instanceId);
-                if (string.IsNullOrEmpty(lockedBy))
+                // A new session can take the lock between polls.
+                if (string.IsNullOrEmpty(lockedBy) || (originalOwner != null && lockedBy != originalOwner))
                 {
                     return;
                 }

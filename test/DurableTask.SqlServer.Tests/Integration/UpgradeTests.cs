@@ -80,6 +80,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.SprocCompleted("dt._GetVersions"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted("dt._UpdateVersion"))

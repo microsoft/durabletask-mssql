@@ -5,10 +5,12 @@
 namespace DurableTask.SqlServer.Tests.Integration
 {
     using System;
+    using System.Buffers.Binary;
     using System.Collections.Generic;
     using System.Data;
     using System.Linq;
     using System.Reflection;
+    using System.Security.Cryptography;
     using System.Threading.Tasks;
     using DurableTask.Core;
     using DurableTask.SqlServer.Tests.Logging;
@@ -48,6 +50,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                 "schema-1.0.0.sql",
                 "schema-1.2.0.sql",
                 "schema-1.6.0.sql",
+                "schema-1.9.1.sql",
                 "logic.sql",
                 "permissions.sql",
             };
@@ -101,6 +104,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted("dt._UpdateVersion"))
@@ -163,6 +167,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted("dt._UpdateVersion"))
@@ -220,6 +225,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted($"{schemaName}._UpdateVersion"))
@@ -283,6 +289,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted($"{firstTestSchemaName}._UpdateVersion"))
@@ -294,6 +301,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted($"{secondTestSchemaName}._UpdateVersion"))
@@ -378,6 +386,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted("dt._UpdateVersion"))
@@ -432,6 +441,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                     LogAssert.ExecutedSqlScript("schema-1.0.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.2.0.sql"),
                     LogAssert.ExecutedSqlScript("schema-1.6.0.sql"),
+                    LogAssert.ExecutedSqlScript("schema-1.9.1.sql"),
                     LogAssert.ExecutedSqlScript("logic.sql"),
                     LogAssert.ExecutedSqlScript("permissions.sql"),
                     LogAssert.SprocCompleted("dt._UpdateVersion"),
@@ -468,6 +478,318 @@ namespace DurableTask.SqlServer.Tests.Integration
             // Verify the Tags column exists on the NewTasks table
             IEnumerable<string> taskColumns = testDb.GetColumns("NewTasks");
             Assert.Contains("Tags", taskColumns);
+        }
+
+        [Theory]
+        [InlineData("SQL_Latin1_General_CP1_CI_AS")]
+        [InlineData("Latin1_General_100_BIN2_UTF8")]
+        public async Task NewTaskHubUsersHaveIndependentKeys(string collation)
+        {
+            // 1. Install the schema after creating a user. Only dbo should keep its name as the hub.
+            using TestDatabase testDb = this.CreateTestDb(collation: collation);
+            IOrchestrationService service = this.CreateServiceWithTestDb(testDb);
+            await SharedTestHelpers.ExecuteSqlAsync(this.output, "CREATE USER [BeforeInstall] WITHOUT LOGIN", testDb.ConnectionString);
+            await service.CreateIfNotExistsAsync();
+
+            var connection = new SqlConnectionStringBuilder(testDb.ConnectionString) { ApplicationName = "ConfiguredHub" };
+            Task<object> Sql(string sql) => SharedTestHelpers.ExecuteSqlAsync(this.output, sql, connection.ConnectionString);
+            Assert.Equal("dbo", await Sql("SELECT dt.CurrentTaskHub()"));
+            await Sql("ALTER ROLE dt_runtime ADD MEMBER [BeforeInstall]");
+            string originalKey = (string)await Sql("EXECUTE AS USER = 'BeforeInstall'; SELECT dt.CurrentTaskHub(); REVERT");
+            Assert.Matches("^BeforeInstall__[0-9A-F]{32}$", originalKey);
+            await Sql("DENY VIEW DEFINITION TO [BeforeInstall]");
+            Assert.Equal(originalKey, await Sql("EXECUTE AS USER = 'BeforeInstall'; SELECT dt.CurrentTaskHub(); REVERT"));
+
+            // 2. Start the same instance ID for users whose names could collide under the old naming rules.
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool utf8 = collation.EndsWith("_UTF8", StringComparison.Ordinal);
+            string longPrefix = utf8 ? new string('\u754c', 5) : new string('?', 16);
+            (string Name, string Prefix)[] users =
+            {
+                ("\u5de5\u4e00", utf8 ? "\u5de5\u4e00" : "??"),
+                ("\u5de5\u4e8c", utf8 ? "\u5de5\u4e8c" : "??"),
+                (new string('\u754c', 85) + "A", longPrefix),
+                (new string('\u754c', 85) + "B", longPrefix),
+            };
+            foreach ((string name, string prefix) in users)
+            {
+                await Sql($"CREATE USER [{name}] WITHOUT LOGIN; ALTER ROLE dt_runtime ADD MEMBER [{name}]");
+                string key = (string)await Sql($"EXECUTE AS USER = N'{name}'; SELECT dt.CurrentTaskHub(); REVERT");
+                Assert.True(keys.Add(key));
+                Assert.StartsWith(prefix + "__", key);
+                Assert.Matches("^[0-9A-F]{32}$", key[(prefix.Length + 2)..]);
+                await Sql($"EXECUTE AS USER = N'{name}'; EXEC dt.CreateInstance @Name = 'Job', @InstanceID = 'same-local-id'; REVERT");
+            }
+
+            // 3. Check that each user's instance and queued event landed in a separate hub.
+            Assert.Equal(users.Length, await Sql("SELECT COUNT(DISTINCT TaskHub) FROM dt.Instances"));
+            Assert.Equal(users.Length, await Sql("SELECT COUNT(DISTINCT TaskHub) FROM dt.NewEvents"));
+
+            // 4. A rename changes the prefix, not the suffix. Pending work stays under the old key.
+            await Sql(@"EXECUTE AS USER = 'BeforeInstall'; EXEC dt.CreateInstance @Name = 'Job', @InstanceID = 'before-rename'; REVERT;
+                ALTER USER [BeforeInstall] WITH NAME = [AfterRename]");
+            Assert.Equal(string.Concat("AfterRename", originalKey.AsSpan("BeforeInstall".Length)),
+                await Sql("EXECUTE AS USER = 'AfterRename'; SELECT dt.CurrentTaskHub(); REVERT"));
+            Assert.Equal(originalKey, await Sql("SELECT TaskHub FROM dt.Instances WHERE InstanceID = 'before-rename'"));
+
+            // 5. A different account reusing the original name must not pick up that pending job.
+            await Sql(@"DROP USER [AfterRename]; CREATE USER [BeforeInstall] WITHOUT LOGIN;
+                ALTER ROLE dt_runtime ADD MEMBER [BeforeInstall]");
+            string replacementKey = (string)await Sql("EXECUTE AS USER = 'BeforeInstall'; SELECT dt.CurrentTaskHub(); REVERT");
+            Assert.StartsWith("BeforeInstall__", replacementKey);
+            Assert.NotEqual(originalKey, replacementKey);
+            Assert.Null(await Sql("EXECUTE AS USER = 'BeforeInstall'; EXEC dt.QuerySingleOrchestration @InstanceID = 'before-rename'; REVERT"));
+
+            // 6. Switch to application-name mode. The configured hub should still be used.
+            await Sql("EXEC dt.SetGlobalSetting @Name = 'TaskHubMode', @Value = 0");
+            Assert.Equal("ConfiguredHub", await Sql("SELECT dt.CurrentTaskHub()"));
+        }
+
+        [Theory]
+        [InlineData("G")] // Windows group
+        [InlineData("X")] // Microsoft Entra group
+        public async Task TaskHubUpgradePreservesExistingAssignmentsAndWork(string groupType)
+        {
+            using TestDatabase testDb = this.CreateTestDb(collation: "SQL_Latin1_General_CP1_CI_AS");
+            IOrchestrationService service = this.CreateServiceWithTestDb(testDb, "custom");
+            await service.CreateIfNotExistsAsync();
+            Task<object> Sql(string sql) => SharedTestHelpers.ExecuteSqlAsync(this.output, sql, testDb.ConnectionString);
+
+            // 1. Set up old hub assignments, including a shared key and a hub with only a queued event.
+            string longName = new('L', 72);
+            const string ExistingUser1 = "\u6d77";
+            const string ExistingUser2 = "\u5c71";
+            await Sql($@"DELETE FROM custom.GlobalSettings WHERE Name LIKE 'TaskHubIdentity:%';
+                DELETE FROM custom.Versions;
+                INSERT INTO custom.Versions (SemanticVersion) VALUES ('1.9.0');
+                CREATE ROLE [PreCutoffGroup];
+                CREATE USER [Billing] WITHOUT LOGIN;
+                CREATE USER [{longName}] WITHOUT LOGIN;
+                CREATE USER [{ExistingUser1}] WITHOUT LOGIN;
+                CREATE USER [{ExistingUser2}] WITHOUT LOGIN;
+                ALTER ROLE custom_runtime ADD MEMBER [Billing];
+                ALTER ROLE custom_runtime ADD MEMBER [{longName}];
+                ALTER ROLE custom_runtime ADD MEMBER [{ExistingUser1}];
+                ALTER ROLE custom_runtime ADD MEMBER [{ExistingUser2}];
+                INSERT INTO custom.Instances (TaskHub, InstanceID, Name, RuntimeStatus)
+                    VALUES ('Billing', 'pending', 'Job', 'Pending'), ('Shared', 'shared', 'Job', 'Pending');
+                INSERT INTO custom.History (TaskHub, InstanceID, ExecutionID, SequenceNumber, EventType)
+                    VALUES ('HistoryOnly', 'history', 'exec', 0, 'ExecutionStarted'), ('Shared', 'shared', 'exec', 0, 'ExecutionStarted');
+                INSERT INTO custom.NewEvents (TaskHub, InstanceID, EventType)
+                    VALUES ('RetiredHub', 'queue-only', 'EventRaised'), ('Shared', 'shared', 'EventRaised');
+                INSERT INTO custom.NewTasks (TaskHub, InstanceID, TaskID)
+                    VALUES ('TaskOnly', 'task', 0), ('Shared', 'shared', 0);
+                INSERT INTO custom.Payloads (TaskHub, InstanceID, PayloadID)
+                    VALUES ('', 'empty-name', NEWID()), ('PayloadOnly', 'first', NEWID()),
+                        ('PayloadOnly', 'second', NEWID()), ('Shared', 'shared', NEWID())");
+            string oldLongKey = (string)await Sql($"SELECT REPLICATE('L', 16) + '__' + CONVERT(varchar(32), HASHBYTES('MD5', '{longName}'), 2)");
+
+            // 2. Record the cutoff as an upgrader that can't list all users or read work rows directly.
+            await Sql(@"CREATE USER [SchemaUpgrader] WITHOUT LOGIN;
+                GRANT ALTER, EXECUTE ON SCHEMA::custom TO [SchemaUpgrader]");
+            Assert.Equal(0, await Sql(@"EXECUTE AS USER = 'SchemaUpgrader';
+                SELECT COUNT(*) FROM sys.database_principals WHERE name = 'Billing'; REVERT"));
+            await Sql("EXECUTE AS USER = 'SchemaUpgrader'; EXEC custom._UpdateVersion '1.9.0'; REVERT");
+            Assert.Equal(",Billing,HistoryOnly,PayloadOnly,RetiredHub,Shared,TaskOnly", await Sql(@"
+                SELECT STRING_AGG(SUBSTRING(Name, LEN('TaskHubIdentity:LegacyGroup:') + 1, 50), ',') WITHIN GROUP (ORDER BY Name)
+                FROM custom.GlobalSettings WHERE Name LIKE 'TaskHubIdentity:LegacyGroup:%'"));
+
+            // 3. Add Shipping after the cutoff. Running setup again must not make it a legacy user.
+            await Sql("CREATE USER [Shipping] WITHOUT LOGIN; ALTER ROLE custom_runtime ADD MEMBER [Shipping]");
+            await service.CreateIfNotExistsAsync();
+
+            // 4. Existing users keep their old hubs, even the shared one, and queued work stays put.
+            Assert.Equal("Billing", await Sql("EXECUTE AS USER = 'Billing'; SELECT custom.CurrentTaskHub(); REVERT"));
+            Assert.Equal(oldLongKey, await Sql($"EXECUTE AS USER = '{longName}'; SELECT custom.CurrentTaskHub(); REVERT"));
+            string sharedKey = (string)await Sql($"SELECT CONVERT(varchar(50), N'{ExistingUser1}')");
+            Assert.Equal(sharedKey, await Sql($"EXECUTE AS USER = N'{ExistingUser1}'; SELECT custom.CurrentTaskHub(); REVERT"));
+            Assert.Equal(sharedKey, await Sql($"EXECUTE AS USER = N'{ExistingUser2}'; SELECT custom.CurrentTaskHub(); REVERT"));
+            Assert.Equal("Billing", await Sql("SELECT TaskHub FROM custom.Instances WHERE InstanceID = 'pending'"));
+            Assert.Equal("RetiredHub", await Sql("SELECT TaskHub FROM custom.NewEvents WHERE InstanceID = 'queue-only'"));
+
+            // 5. Shipping's hub label uses its name; the suffix identifies its account.
+            string newKey = (string)await Sql("EXECUTE AS USER = 'Shipping'; SELECT custom.CurrentTaskHub(); REVERT");
+            Assert.Equal(await ExpectedKeyAsync("Shipping"), newKey);
+            Assert.DoesNotContain(newKey, new[] { "Billing", oldLongKey, sharedKey, "RetiredHub" });
+
+            // 6. The settings procedure must reject changes to the cutoff.
+            SqlException error = await Assert.ThrowsAsync<SqlException>(() => Sql(
+                "EXEC custom.SetGlobalSetting @Name = 'TaskHubIdentity:Cutoff', @Value = NULL"));
+            Assert.Equal(50000, error.Number);
+
+            // 7. Renaming Billing keeps username-based routing; a replacement user must not inherit Billing's hub.
+            await Sql("ALTER USER [Billing] WITH NAME = [Finance]");
+            Assert.Equal("Finance", await Sql("EXECUTE AS USER = 'Finance'; SELECT custom.CurrentTaskHub(); REVERT"));
+            await Sql("DROP USER [Finance]; CREATE USER [Billing] WITHOUT LOGIN; ALTER ROLE custom_runtime ADD MEMBER [Billing]");
+            string replacementKey = (string)await Sql("EXECUTE AS USER = 'Billing'; SELECT custom.CurrentTaskHub(); REVERT");
+            Assert.Equal(await ExpectedKeyAsync("Billing"), replacementKey);
+
+            // 8. Use SQL roles to stand in for Windows and Entra groups in CI.
+            await Sql(@"CREATE ROLE [PostCutoffGroup];
+                CREATE USER [RetiredHub] WITHOUT LOGIN;
+                ALTER ROLE custom_runtime ADD MEMBER [RetiredHub];
+                ALTER ROLE [PreCutoffGroup] ADD MEMBER [RetiredHub];
+                ALTER ROLE [PreCutoffGroup] ADD MEMBER [Shipping]");
+            string groupPrincipals = $@"(SELECT principal_id, sid, create_date,
+                CASE WHEN name IN (N'PreCutoffGroup', N'PostCutoffGroup') THEN '{groupType}' ELSE type END AS type
+                FROM sys.database_principals) P";
+            string definition = (string)await Sql("SELECT OBJECT_DEFINITION(OBJECT_ID(N'custom.CurrentTaskHub'))");
+            await Sql(definition.Replace("custom.CurrentTaskHub()", "custom.TestGroupOnlyHub()")
+                .Replace("DATABASE_PRINCIPAL_ID()", "0")
+                .Replace("sys.database_principals P", groupPrincipals));
+            await Sql("GRANT EXECUTE ON OBJECT::custom.TestGroupOnlyHub TO custom_runtime");
+
+            // 9. In the old group, RetiredHub had queued work at the cutoff; Shipping did not.
+            const string PopulatedHubQuery = "EXECUTE AS USER = 'RetiredHub'; SELECT custom.TestGroupOnlyHub(); REVERT";
+            const string EmptyHubQuery = "EXECUTE AS USER = 'Shipping'; SELECT custom.TestGroupOnlyHub(); REVERT";
+            string shippingGroupOnlyKey = await ExpectedKeyAsync("Shipping", groupOnly: true);
+            Assert.Equal("RetiredHub", await Sql(PopulatedHubQuery));
+            Assert.Equal(shippingGroupOnlyKey, await Sql(EmptyHubQuery));
+
+            // 10. In a new group, both members get their own generated key, even if the old hub had work.
+            await Sql(@"ALTER ROLE [PreCutoffGroup] DROP MEMBER [RetiredHub];
+                ALTER ROLE [PreCutoffGroup] DROP MEMBER [Shipping];
+                ALTER ROLE [PostCutoffGroup] ADD MEMBER [RetiredHub];
+                ALTER ROLE [PostCutoffGroup] ADD MEMBER [Shipping]");
+            Assert.Equal(await ExpectedKeyAsync("RetiredHub", groupOnly: true), await Sql(PopulatedHubQuery));
+            Assert.Equal(shippingGroupOnlyKey, await Sql(EmptyHubQuery));
+
+            async Task<string> ExpectedKeyAsync(string name, bool groupOnly = false)
+            {
+                using var connection = new SqlConnection(testDb.ConnectionString);
+                using SqlCommand command = connection.CreateCommand();
+                command.CommandText = @"SELECT principal_id, sid, CONVERT(varchar(16), name COLLATE DATABASE_DEFAULT)
+                    FROM sys.database_principals WHERE name = @name";
+                command.Parameters.Add("@name", SqlDbType.NVarChar, 128).Value = name;
+                await connection.OpenAsync();
+                using SqlDataReader reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                byte[] sid = reader.GetFieldValue<byte[]>(1);
+                byte[] identity = new byte[sizeof(int) + sid.Length];
+                BinaryPrimitives.WriteInt32BigEndian(identity, groupOnly ? 0 : reader.GetInt32(0));
+                sid.CopyTo(identity, sizeof(int));
+                return $"{reader.GetString(2)}__{Convert.ToHexString(SHA256.HashData(identity), 0, 16)}";
+            }
+        }
+
+        [Theory]
+        [InlineData("ALTER ROLE db_owner ADD MEMBER [Installer]", true)]
+        [InlineData("GRANT VIEW DEFINITION TO [Installer]", true)]
+        [InlineData("", false)]
+        [InlineData("GRANT VIEW DEFINITION TO [Installer]; DENY VIEW DEFINITION ON USER::[Denied] TO [Installer]; " +
+            "DENY VIEW DEFINITION ON USER::[Empty] TO [Installer]", false)]
+        public async Task TaskHubUpgradeResolvesHiddenUsers(string installerPermissions, bool complete)
+        {
+            // 1. Set up a 1.9.0 schema with hidden users, pending work, and the installer's catalog permissions.
+            using TestDatabase testDb = this.CreateTestDb();
+            await this.CreateServiceWithTestDb(testDb, "custom").CreateIfNotExistsAsync();
+            // An expected SQL error can end an impersonated batch before REVERT. Don't pool those connections.
+            var connection = new SqlConnectionStringBuilder(testDb.ConnectionString) { Pooling = false };
+            Task<object> Sql(string sql) => SharedTestHelpers.ExecuteSqlAsync(this.output, sql, connection.ConnectionString);
+            Task<object> AsUser(string user, string sql) => Sql($"EXECUTE AS USER = '{user}'; {sql}; REVERT");
+            const string Hub = "SELECT custom.CurrentTaskHub()";
+            const string Register = "EXEC custom._UpdateVersion @RegisterTaskHubUsers = 1";
+
+            await Sql($@"DELETE FROM custom.GlobalSettings WHERE Name LIKE 'TaskHubIdentity:%';
+                DELETE FROM custom.Versions;
+                INSERT INTO custom.Versions (SemanticVersion) VALUES ('1.9.0');
+                CREATE USER [Installer] WITHOUT LOGIN;
+                GRANT CONTROL ON SCHEMA::custom TO [Installer];
+                CREATE USER [Known] WITHOUT LOGIN; ALTER ROLE custom_runtime ADD MEMBER [Known];
+                CREATE USER [Denied] WITHOUT LOGIN; ALTER ROLE custom_runtime ADD MEMBER [Denied];
+                CREATE USER [Empty] WITHOUT LOGIN; ALTER ROLE custom_runtime ADD MEMBER [Empty];
+                DENY VIEW DEFINITION TO [Known], [Denied], [Empty];
+                GRANT VIEW DEFINITION ON USER::[Known] TO [Installer];
+                INSERT INTO custom.Instances (TaskHub, InstanceID, Name, RuntimeStatus)
+                    VALUES ('Denied', 'pending', 'Job', 'Pending'), ('Retired', 'old-job', 'Job', 'Pending');
+                {installerPermissions}");
+            Assert.Equal(0, await AsUser("Denied", "SELECT COUNT(*) FROM sys.database_principals WHERE principal_id = DATABASE_PRINCIPAL_ID()"));
+
+            // 2. Upgrade as the installer, then create a hidden user whose name matches a populated old hub.
+            await AsUser("Installer", "EXEC custom._UpdateVersion '1.9.1'");
+            await Sql(@"CREATE USER [Retired] WITHOUT LOGIN; ALTER ROLE custom_runtime ADD MEMBER [Retired];
+                DENY VIEW DEFINITION TO [Retired]");
+
+            // 3. Check routing before repair: Known was recorded, Empty can start work, and ambiguous assignments must wait.
+            Assert.Equal("Known", await AsUser("Known", Hub));
+            string emptyKey = (string)await AsUser("Empty", Hub);
+            if (complete)
+            {
+                Assert.Equal("Empty", emptyKey);
+                Assert.Equal("Denied", await AsUser("Denied", Hub));
+                Assert.Matches("^Retired__[0-9A-F]{32}$", (string)await AsUser("Retired", Hub));
+            }
+            else
+            {
+                Assert.Matches("^Empty__[0-9A-F]{32}$", emptyKey);
+                SqlException existing = await Assert.ThrowsAsync<SqlException>(() =>
+                    AsUser("Denied", "EXEC custom.CreateInstance @Name = 'Job', @InstanceID = 'blocked'"));
+                SqlException newcomer = await Assert.ThrowsAsync<SqlException>(() => AsUser("Retired", Hub));
+                Assert.Contains(Register, existing.Message);
+                Assert.Contains(Register, newcomer.Message);
+                Assert.Equal(0, await Sql("SELECT COUNT(*) FROM custom.Instances WHERE InstanceID = 'blocked'"));
+
+                SqlException partial = await Assert.ThrowsAsync<SqlException>(() => AsUser("Installer", Register));
+                Assert.Equal(50000, partial.Number);
+            }
+
+            // 4. Start work in Empty's assigned hub, then complete registration twice as the owner.
+            await AsUser("Empty", "EXEC custom.CreateInstance @Name = 'Job', @InstanceID = 'started-after-upgrade'");
+            await Sql($"{Register}; {Register}");
+
+            // 5. Verify existing users retain their work and the newcomer cannot see the retired user's job.
+            Assert.Equal(emptyKey, await AsUser("Empty", Hub));
+            Assert.Equal("started-after-upgrade", await AsUser("Empty", "EXEC custom.QuerySingleOrchestration 'started-after-upgrade'"));
+            Assert.Equal("pending", await AsUser("Denied", "EXEC custom.QuerySingleOrchestration 'pending'"));
+            await AsUser("Denied", "EXEC custom.CreateInstance @Name = 'Job', @InstanceID = 'after-registration'");
+            Assert.Equal("Denied", await Sql("SELECT TaskHub FROM custom.NewEvents WHERE InstanceID = 'after-registration'"));
+            Assert.Matches("^Retired__[0-9A-F]{32}$", (string)await AsUser("Retired", Hub));
+            Assert.Null(await AsUser("Retired", "EXEC custom.QuerySingleOrchestration 'old-job'"));
+        }
+
+        [Fact]
+        public async Task ExplicitHubMappingRestoresPendingWorkAfterUserRecreation()
+        {
+            // 1. Start a job under the automatically assigned hub. Both usernames have the same varchar prefix in this database.
+            using TestDatabase testDb = this.CreateTestDb(collation: "SQL_Latin1_General_CP1_CI_AS");
+            await this.CreateServiceWithTestDb(testDb, "custom").CreateIfNotExistsAsync();
+            var connection = new SqlConnectionStringBuilder(testDb.ConnectionString) { ApplicationName = "ConfiguredHub" };
+            Task<object> Sql(string sql) => SharedTestHelpers.ExecuteSqlAsync(this.output, sql, connection.ConnectionString);
+            Task<object> AsUser(string user, string sql) => Sql($"EXECUTE AS USER = N'{user}'; {sql}; REVERT");
+            const string AppUser = "Billing\u6d77";
+            const string OtherUser = "Billing\u5c71";
+            const string Hub = "SELECT custom.CurrentTaskHub()";
+            const string QueryPending = "EXEC custom.QuerySingleOrchestration @InstanceID = 'pending'";
+            string createAppUser = $"CREATE USER [{AppUser}] WITHOUT LOGIN; ALTER ROLE custom_runtime ADD MEMBER [{AppUser}]";
+            await Sql($@"{createAppUser}; CREATE USER [{OtherUser}] WITHOUT LOGIN;
+                ALTER ROLE custom_runtime ADD MEMBER [{OtherUser}]; ALTER ROLE db_datawriter ADD MEMBER [{OtherUser}]");
+            string oldHub = (string)await AsUser(AppUser, Hub);
+            await AsUser(AppUser, "EXEC custom.CreateInstance @Name = 'Job', @InstanceID = 'pending'");
+
+            // 2. A recreated user gets a new hub. The owner explicitly supplies the saved key to recover the pending job.
+            await Sql($"DROP USER [{AppUser}]; {createAppUser}; DENY VIEW DEFINITION TO [{AppUser}]");
+            Assert.NotEqual(oldHub, await AsUser(AppUser, Hub));
+            Assert.Null(await AsUser(AppUser, QueryPending));
+            await Sql($"INSERT INTO custom.TaskHubMappings ([UserName], [TaskHub]) VALUES (N'{AppUser}', '{oldHub}')");
+            Assert.Equal(oldHub, await AsUser(AppUser, Hub));
+            Assert.Equal("pending", await AsUser(AppUser, QueryPending));
+            Assert.Null(await AsUser(OtherUser, QueryPending));
+
+            // 3. Pinning follows the database username, not its SID, and cannot be changed by runtime or data-writer permissions.
+            await Sql($"DROP USER [{AppUser}]; {createAppUser}");
+            Assert.Equal("pending", await AsUser(AppUser, QueryPending));
+            foreach (string permission in new[] { "INSERT", "UPDATE", "DELETE" })
+            {
+                Assert.Equal(0, await AsUser(OtherUser, $"SELECT HAS_PERMS_BY_NAME('custom.TaskHubMappings', 'OBJECT', '{permission}')"));
+            }
+
+            // 4. Application-name mode ignores the pin. Removing the pin restores automatic routing without moving the job.
+            await Sql("EXEC custom.SetGlobalSetting @Name = 'TaskHubMode', @Value = 0");
+            Assert.Equal("ConfiguredHub", await AsUser(AppUser, Hub));
+            await Sql($@"EXEC custom.SetGlobalSetting @Name = 'TaskHubMode', @Value = 1;
+                DELETE FROM custom.TaskHubMappings WHERE [UserName] = N'{AppUser}'");
+            Assert.Null(await AsUser(AppUser, QueryPending));
+            Assert.Equal(oldHub, await Sql("SELECT TaskHub FROM custom.Instances WHERE InstanceID = 'pending'"));
         }
 
         /// <summary>
@@ -618,6 +940,7 @@ namespace DurableTask.SqlServer.Tests.Integration
                 $"{schemaName}.History",
                 $"{schemaName}.Instances",
                 $"{schemaName}.Payloads",
+                $"{schemaName}.TaskHubMappings",
                 $"{schemaName}.Versions",
             };
 

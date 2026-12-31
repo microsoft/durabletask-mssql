@@ -9,6 +9,9 @@ BEGIN
     CREATE ROLE __SchemaNamePlaceholder___runtime
 END
 
+-- Only the owner should assign users to hubs, even if an app has database-wide data writer permissions.
+DENY INSERT, UPDATE, DELETE ON OBJECT::__SchemaNamePlaceholder__.TaskHubMappings TO public
+
 -- Each stored procedure that is granted to dt_runtime must limits access to data based 
 -- on the task hub since that is. that no
 -- database user can access data created by another database user.

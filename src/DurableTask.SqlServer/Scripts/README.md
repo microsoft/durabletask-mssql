@@ -57,6 +57,14 @@ The `PublishedV1_6_0TableValuedParameterContractsRemainCompatible` integration t
 
 ## Changing Stored Procedures or Permissions
 
+Workers use `CurrentTaskHub()` to find their queued jobs. Keep the hub name format stable. `_UpdateVersion` records the upgrade time, which hubs contain work, and the SIDs of visible database users. Never reset this snapshot on subsequent upgrades or infer legacy ownership from a hub name alone. The cutoff uses SQL Server's local clock, so a clock rollback can make a new user appear older than the upgrade.
+
+The upgrade holds schema locks while it records populated hubs. Keep `TaskHub` as the leading index key on all five work tables so the snapshot can seek to the next distinct hub instead of scanning every work row.
+
+The owner-only `@RegisterTaskHubUsers = 1` mode completes a partial SID list for populated legacy hubs without changing the cutoff or recording a version. Keep this on an existing procedure: an upgrader with `CONTROL` on the schema can alter it but cannot necessarily create a new procedure.
+
+`TaskHubMappings` is separate from the upgrade snapshot: rows are explicit routing decisions made by the table owner. Never backfill these rows or grant runtime users write access. The Unicode username key uses a binary collation so two distinct names cannot match because of the data collation or a conversion to `varchar`.
+
 The `logic.sql` and `permissions.sql` files can be modified as needed. These files are not versioned and are executed every time the application starts (Azure Durable Functions) or every time `CreateAsync` or `CreateIfNotExistsAsync` is called (Durable Task Framework).
 
 ## Testing Schema Changes
